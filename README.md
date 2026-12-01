@@ -127,45 +127,13 @@ The lab caps the combined number of ready, active, delayed, and other unfinished
 | POST | /api/load/scenario?preset=normal | 202 for single, normal, or burst. 400 for an unknown preset. 409 during another run. |
 | POST | /api/load/command?source=storefront | 202 when admitted. 400 for an unknown source. 429 with Retry-After at capacity. |
 
-## Testing
-
-From the repository root, run:
-
-~~~bash
-npm ci --prefix frontend
-npm test --prefix frontend
-~~~
-
-Set **TITANX_REDIS_URL** to a reachable test Redis instance before running the command to include the full overload, handoff, retry, and run-isolation test. Without Redis configured, that one test is reported as skipped. The test starts its own dashboard and workers using an isolated Redis key prefix.
-
-The [testing guide](docs/testing.md) contains black-box and white-box cases, reproducible steps, expected outcomes, and deployment acceptance checks. GitHub Actions runs the scheduler suites with a Redis service, checks the Vercel build, and runs the C++ and Java reference checks separately.
-
-## Deploy the Vercel preview
-
-Vercel serves the **Job flow** simulator as static assets. The **live Redis load lab** runs on a separate host that can keep the Node API and four BullMQ workers running and reach Redis. The Vercel project configuration builds an explicit static asset list.
-
-1. Import this repository into Vercel. Use the repository root, Node.js 22 or later, and the checked-in Vercel configuration.
-2. Deploy a preview and verify that **Job flow** can step, run, and reset on desktop and mobile.
-3. To link the live lab, run the API, worker process, and Redis on a persistent host. Give the lab an HTTPS address, then set **TITANX_PUBLIC_LAB_URL** in Vercel to its full URL ending in **/load-lab** and redeploy. The deployment shows a handoff page for the lab until that address is configured.
-4. Put the live lab behind access control before allowing remote mutations. Keep the Redis endpoint and credentials private. The Vercel environment variable contains only a public lab URL.
-
-Build the Vercel assets locally with:
-
-~~~bash
-node scripts/build-vercel.mjs
-~~~
-
-The output directory is **dist/titanx-vercel**. See [Vercel project configuration](https://vercel.com/docs/project-configuration/vercel-json) and [Vercel Functions duration limits](https://vercel.com/docs/functions/configuring-functions/duration).
-
 ## Repository map
 
 | Path | Purpose |
 | --- | --- |
 | [frontend](frontend/) | Browser simulator, dashboard, HTTP server, queue admission, and worker process. |
 | [infra/scheduler-compose.yml](infra/scheduler-compose.yml) | Dashboard, worker, and Redis services. |
-| [docs/testing.md](docs/testing.md) | Test procedures and acceptance criteria. |
 | [backend](backend/), [api-gateway](api-gateway/), [matching-engine](matching-engine/) | Earlier C++ and Java reference modules. They run independently of the scheduler UI. |
-| [.github/workflows/ci.yml](.github/workflows/ci.yml) | Scheduler, C++, and Java checks. |
 
 ## Scope and limits
 
