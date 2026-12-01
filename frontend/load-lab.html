@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>TitanX · Redis Load Lab</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/load-lab.mjs"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to dashboard</a>
+  <div class="app-frame">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="TitanX home">
+        <span class="brand-mark"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#waypoints"></use></svg></span>
+        <span><strong>Titan<span>X</span></strong><small>Job scheduler</small></span>
+      </a>
+      <span class="mode"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#server"></use></svg>Redis-backed workers</span>
+    </header>
+    <div class="app-layout">
+      <nav class="rail" aria-label="TitanX views">
+        <a href="/" aria-label="Job flow"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#layout-dashboard"></use></svg><span>Job flow</span></a>
+        <a href="/load-lab" aria-label="Redis load lab" aria-current="page"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#database"></use></svg><span>Redis lab</span></a>
+      </nav>
+      <main class="shell" id="main">
+        <div class="intro">
+          <h1>Redis <span>load lab</span></h1><p>Send store commands through Redis and see how the queue handles a traffic spike.</p>
+        </div>
+        <div class="actionbar">
+          <span class="clock"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#gauge"></use></svg>Traffic controls</span>
+          <div class="controls">
+            <button data-run="normal" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#activity"></use></svg><span>Normal traffic</span></button>
+            <button data-run="single" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#send"></use></svg><span>Send one command</span></button>
+            <button data-run="burst" type="button" class="primary"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#zap"></use></svg><span>Start flash sale</span></button>
+          </div>
+        </div>
+        <p class="feedback" id="load-feedback" role="status"></p>
+        <dl class="stats lab-stats" aria-label="Current run statistics">
+          <div class="metric metric-blue"><dt>Open jobs / limit</dt><dd id="capacity">—</dd><span class="metric-note" id="queue-detail"></span><span class="metric-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#layers-3"></use></svg></span></div>
+          <div class="metric metric-gold"><dt>Workers on this run</dt><dd id="active">—</dd><span class="metric-note">One job per worker</span><span class="metric-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#cpu"></use></svg></span></div>
+          <div class="metric metric-green"><dt>Completed this run</dt><dd id="completed">—</dd><span class="metric-note" id="latency-detail">Run p95: —</span><span class="metric-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#circle-check"></use></svg></span></div>
+          <div class="metric metric-rose"><dt>Awaiting admission</dt><dd id="pending">—</dd><span class="metric-note" id="deferred-detail"></span><span class="metric-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#shield-alert"></use></svg></span></div>
+        </dl>
+        <section class="panel dispatch" aria-labelledby="dispatch-title">
+          <header class="panel-heading">
+            <span class="panel-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#waypoints"></use></svg></span>
+            <div><h2 id="dispatch-title">Live dispatch</h2><p>When a worker frees up, it pulls the next eligible job from Redis.</p></div>
+          </header>
+          <div class="dispatch-flow">
+            <div class="dispatch-queue">
+              <h3>Redis queue</h3>
+              <p id="dispatch-count">Waiting for a run.</p>
+              <ol id="dispatch-jobs" aria-label="Next jobs in dispatch order"></ol>
+            </div>
+            <span class="dispatch-connector" aria-hidden="true"><svg class="icon" focusable="false"><use href="/lucide.svg#skip-forward"></use></svg></span>
+            <ul class="dispatch-workers" id="dispatch-workers" aria-label="Live worker assignments"></ul>
+          </div>
+        </section>
+        <div class="bento lab-bento">
+          <section class="panel chart-panel">
+            <div class="section-heading">
+              <header class="panel-heading"><span class="panel-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#chart-no-axes-combined"></use></svg></span><div><h2>Queue pressure</h2><p>Open jobs for this run against the Redis limit.</p></div></header>
+              <ul class="legend" aria-label="Chart legend">
+                <li class="tone-blue">Open jobs</li><li class="tone-amber">Capacity</li>
+              </ul>
+            </div>
+            <canvas id="pressure" role="img" aria-label="Number of open jobs over time"></canvas>
+            <p class="quiet" id="pressure-summary"></p>
+          </section>
+          <div class="phase-stack">
+            <section class="panel phase" aria-labelledby="phase-title">
+              <span class="panel-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#gauge"></use></svg></span>
+              <h2 id="phase-title">Current phase</h2>
+              <p id="phase-message">Connecting to Redis…</p>
+            </section>
+            <section class="panel scenario" aria-labelledby="scenario-title">
+              <span class="panel-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#zap"></use></svg></span>
+              <h2 id="scenario-title">No traffic scenario yet</h2>
+              <p id="scenario-progress">Select a preset to begin.</p>
+            </section>
+          </div>
+          <section class="panel activity-panel">
+            <header class="panel-heading"><span class="panel-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#history"></use></svg></span><div><h2>Run events</h2><p>Admissions, worker pickups, completions, and deferrals.</p></div></header>
+            <ol id="load-events" class="activity" aria-label="Current run events" tabindex="0"></ol>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+</body>
+</html>

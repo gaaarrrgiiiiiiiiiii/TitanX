@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>TitanX · Job Scheduler</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/dashboard.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to dashboard</a>
+  <div class="app-frame">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="TitanX home">
+        <span class="brand-mark"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#waypoints"></use></svg></span>
+        <span><strong>Titan<span>X</span></strong><small>Job scheduler</small></span>
+      </a>
+      <span class="mode"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#flask-conical"></use></svg>Interactive simulation</span>
+    </header>
+    <div class="app-layout">
+      <nav class="rail" aria-label="TitanX views">
+        <a href="/" aria-label="Job flow" aria-current="page"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#layout-dashboard"></use></svg><span>Job flow</span></a>
+        <a href="/load-lab" aria-label="Redis load lab"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#database"></use></svg><span>Redis lab</span></a>
+      </nav>
+      <main class="shell" id="main">
+        <div class="intro">
+          <h1>Job <span>flow</span></h1><p>Follow a store command from its source to the agent that carries it out.</p>
+        </div>
+        <div class="actionbar">
+          <span class="clock"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#clock-3"></use></svg>Simulated time <strong id="clock">0s</strong></span>
+          <div class="controls">
+            <button id="step" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#skip-forward"></use></svg><span>Step</span></button>
+            <button id="reset" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#rotate-ccw"></use></svg><span>Reset</span></button>
+            <button id="play" type="button" class="primary"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#play"></use></svg><span>Run scenario</span></button>
+          </div>
+        </div>
+        <p id="feedback" class="feedback" role="status"></p>
+        <dl class="stats" aria-label="Scheduler statistics">
+          <div class="metric metric-blue"><dt>Waiting</dt><dd id="waiting">0</dd><span class="metric-note">Queued, blocked, or retrying</span><span class="metric-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#layers-3"></use></svg></span></div>
+          <div class="metric metric-gold"><dt>Running</dt><dd id="running">0</dd><span class="metric-note">Assigned to agents</span><span class="metric-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#activity"></use></svg></span></div>
+          <div class="metric metric-green"><dt>Completed</dt><dd id="succeeded">0</dd><span class="metric-note">Successful jobs</span><span class="metric-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#circle-check"></use></svg></span></div>
+          <div class="metric metric-rose"><dt>Needs attention</dt><dd id="attention">0</dd><span class="metric-note">Retries and failed jobs</span><span class="metric-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#triangle-alert"></use></svg></span></div>
+        </dl>
+        <div class="bento job-bento">
+          <section class="panel chart-panel">
+            <div class="section-heading">
+              <header class="panel-heading"><span class="panel-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#chart-no-axes-combined"></use></svg></span><div><h2>Queue over time</h2><p>Job counts per simulation tick.</p></div></header>
+              <ul class="legend" aria-label="Chart legend">
+                <li class="tone-blue">Waiting</li><li class="tone-amber">Running</li><li class="tone-mint">Completed</li>
+              </ul>
+            </div>
+            <canvas id="chart" role="img" aria-label="Job counts by simulated time"></canvas>
+            <h3 class="outcome-title">Store outcomes</h3>
+            <dl id="outcomes" class="outcomes"></dl>
+          </section>
+          <section class="panel sources">
+            <header class="panel-heading"><span class="panel-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#radio"></use></svg></span><div><h2>Command sources</h2><p>Select a source to send a command.</p></div></header>
+            <div id="sources"></div>
+          </section>
+          <section class="panel queue">
+            <header class="panel-heading"><span class="panel-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#list-ordered"></use></svg></span><div><h2>Job queue</h2><p>Dependencies first, then priority and arrival.</p></div></header>
+            <ul id="queue" aria-label="Waiting jobs" tabindex="0"></ul>
+          </section>
+          <section class="panel workers">
+            <header class="panel-heading"><span class="panel-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#bot"></use></svg></span><div><h2>Agents</h2><p>One job per agent at a time.</p></div></header>
+            <ul id="workers" aria-label="Agent assignments"></ul>
+          </section>
+          <section class="panel activity-panel">
+            <header class="panel-heading"><span class="panel-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="/lucide.svg#history"></use></svg></span><div><h2>Job activity</h2><p>State changes and agent results.</p></div></header>
+            <ol id="activity" class="activity" aria-label="Job event history" tabindex="0"></ol>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+</body>
+</html>

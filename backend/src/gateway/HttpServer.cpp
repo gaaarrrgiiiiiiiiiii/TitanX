@@ -1,307 +1,217 @@
 #include "titanx/gateway/HttpServer.hpp"
-
-#include <nlohmann/json.hpp>
-#include <spdlog/spdlog.h>
+#include <openssl/crypto.h>
 #include <algorithm>
+#include <charconv>
+#include <cstdlib>
+#include <sstream>
 
 namespace titanx {
+namespace {
+using nlohmann::json;
 
-HttpServer::HttpServer(MatchingEngine& engine,
-                       CircuitBreaker& circuitBreaker,
-                       JwtTokenService& jwtService,
-                       TokenBucketRateLimiter& rateLimiter,
-                       uint16_t port)
-    : engine_(engine)
-    , circuitBreaker_(circuitBreaker)
-    , jwtService_(jwtService)
-    , rateLimiter_(rateLimiter)
-    , port_(port) {
+crow::response respond(int status, const json& data) {
+    crow::response reply(status, data.dump());
+    reply.set_header("Content-Type", "application/json");
+    reply.set_header("Cache-Control", "no-store");
+    reply.set_header("X-Content-Type-Options", "nosniff");
+    return reply;
+}
 
+bool permitted(const JwtClaims& claims, const std::string& scope) {
+    return std::find(claims.permissions.begin(), claims.permissions.end(), scope) != claims.permissions.end();
+}
+
+std::string normalizeSymbol(std::string value) {
+    if (value.empty() || value.size() > 20) throw std::invalid_argument("Invalid symbol");
+    for (char& c : value) {
+        if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'))
+            throw std::invalid_argument("Invalid symbol");
+    }
+    return value;
+}
+
+int64_t getPrice(const json& body, const char* key) {
+    if (!body.contains(key) || body[key].is_null()) return 0;
+    if (body[key].is_string()) return price_to_fixed(body[key].get<std::string>());
+    if (body[key].is_number()) return price_to_fixed(body[key].get<double>());
+    throw std::invalid_argument("Invalid price");
+}
+
+bool matchesKey(const char* keyName, const std::string& supplied) {
+    const auto* key = std::getenv(keyName);
+    if (!key) return false;
+    auto size = std::char_traits<char>::length(key);
+    return size >= 32 && size == supplied.size() && CRYPTO_memcmp(key, supplied.data(), size) == 0;
+}
+} // namespace
+
+HttpServer::HttpServer(MatchingEngine& engine, CircuitBreaker& circuitBreaker,
+                       JwtTokenService& jwtService, TokenBucketRateLimiter& rateLimiter,
+                       RiskEngine& risk, std::function<bool()> ready,
+                       uint16_t port, std::string bindAddress)
+    : engine_(engine), circuitBreaker_(circuitBreaker), jwtService_(jwtService),
+      rateLimiter_(rateLimiter), port_(port), bindAddress_(std::move(bindAddress)),
+      risk_(risk), ready_(std::move(ready)) {
     setupRoutes();
 }
 
-// ---------------------------------------------------------------
-//  JWT Authentication Helper
-// ---------------------------------------------------------------
-
-std::pair<bool, JwtClaims> HttpServer::authenticate(const crow::request& req) {
-    std::string authHeader = req.get_header_value("Authorization");
-    if (authHeader.empty() || authHeader.substr(0, 7) != "Bearer ") {
-        return {false, JwtClaims{.valid = false, .error = "Missing Authorization header"}};
-    }
-
-    std::string token = authHeader.substr(7);
-    JwtClaims claims = jwtService_.validateAndExtract(token);
-    return {claims.valid, claims};
+JwtClaims HttpServer::authenticate(const crow::request& req) {
+    const auto& header = req.get_header_value("Authorization");
+    if (header.compare(0, 7, "Bearer ") != 0) return {};
+    return jwtService_.validateAndExtract(header.substr(7));
 }
 
-// ---------------------------------------------------------------
-//  Route Setup
-// ---------------------------------------------------------------
-
 void HttpServer::setupRoutes() {
-
-    // ---- POST /api/v1/auth/login ----
     CROW_ROUTE(app_, "/api/v1/auth/login").methods(crow::HTTPMethod::POST)
     ([this](const crow::request& req) {
+        if (!jwtService_.enabled()) return respond(503, {{"error", "AUTH_DISABLED"}});
+        if (!rateLimiter_.tryAcquire("global", "login")) return respond(429, {{"error", "RATE_LIMIT"}});
+        if (req.body.size() > 4096) return respond(413, {{"error", "REQUEST_TOO_LARGE"}});
         try {
-            auto body = nlohmann::json::parse(req.body);
-            std::string accountId = body.value("accountId", "");
-            std::string password  = body.value("password", "");
-
-            if (accountId.empty()) {
-                return crow::response(400,
-                    nlohmann::json({{"error", "INVALID_REQUEST"},
-                                    {"message", "accountId required"}}).dump());
-            }
-
-            // Simplified auth — in production, check against account DB
-            if (password != "titan") {
-                return crow::response(401,
-                    nlohmann::json({{"error", "UNAUTHORIZED"},
-                                    {"message", "Invalid credentials"}}).dump());
-            }
-
-            std::string accessToken = jwtService_.generateAccessToken(
-                accountId, {"READ", "TRADE"});
-            std::string refreshToken = jwtService_.generateRefreshToken(
-                accountId, generate_uuid());
-
-            nlohmann::json resp;
-            resp["accessToken"]  = accessToken;
-            resp["refreshToken"] = refreshToken;
-            resp["expiresIn"]    = 900; // 15 minutes in seconds
-
-            auto r = crow::response(200, resp.dump());
-            r.set_header("Content-Type", "application/json");
-            return r;
-        } catch (const std::exception& e) {
-            return crow::response(400,
-                nlohmann::json({{"error", "INVALID_REQUEST"},
-                                {"message", e.what()}}).dump());
+            const auto body = json::parse(req.body);
+            const auto account = body.at("accountId").get<std::string>();
+            const auto key = body.at("password").get<std::string>();
+            std::vector<std::string> scopes;
+            if (account == "operator" && matchesKey("TITANX_OPERATOR_KEY", key)) scopes = {"READ", "ADMIN"};
+            if (account == "trader" && matchesKey("TITANX_TRADER_KEY", key)) scopes = {"READ", "TRADE"};
+            if (account == "trader2" && matchesKey("TITANX_SECOND_TRADER_KEY", key)) scopes = {"READ", "TRADE"};
+            if (scopes.empty()) return respond(401, {{"error", "UNAUTHORIZED"}});
+            return respond(200, {{"accessToken", jwtService_.generateAccessToken(account, scopes)},
+                                 {"expiresIn", 900}});
+        } catch (const std::exception&) {
+            return respond(400, {{"error", "INVALID_REQUEST"}});
         }
     });
 
-    // ---- POST /api/v1/orders ----
     CROW_ROUTE(app_, "/api/v1/orders").methods(crow::HTTPMethod::POST)
     ([this](const crow::request& req) {
-        // Authenticate
-        auto [authed, claims] = authenticate(req);
-        if (!authed) {
-            return crow::response(401,
-                nlohmann::json({{"error", "UNAUTHORIZED"},
-                                {"message", claims.error}}).dump());
-        }
-
-        // Rate limiting
-        if (!rateLimiter_.tryAcquire(claims.accountId, "ORDER_SUBMIT")) {
-            long retryAfter = rateLimiter_.retryAfterSeconds(
-                claims.accountId, "ORDER_SUBMIT");
-            auto r = crow::response(429,
-                nlohmann::json({{"error", "RATE_LIMIT_EXCEEDED"},
-                    {"message", "Maximum 100 orders/second per account"},
-                    {"retryAfter", retryAfter}}).dump());
-            r.set_header("Retry-After", std::to_string(retryAfter));
-            r.set_header("Content-Type", "application/json");
-            return r;
-        }
-
+        const auto claims = authenticate(req);
+        if (!claims.valid) return respond(401, {{"error", "UNAUTHORIZED"}});
+        if (!permitted(claims, "TRADE")) return respond(403, {{"error", "FORBIDDEN"}});
+        if (!ready_()) return respond(503, {{"error", "JOURNAL_UNAVAILABLE"}});
+        if (!rateLimiter_.tryAcquire(claims.accountId, "submit")) return respond(429, {{"error", "RATE_LIMIT"}});
+        if (req.body.size() > 4096) return respond(413, {{"error", "REQUEST_TOO_LARGE"}});
         try {
-            auto body = nlohmann::json::parse(req.body);
-
-            std::string symbolStr = body.value("symbol", "");
-            std::string sideStr   = body.value("side", "");
-            std::string typeStr   = body.value("type", "");
-            int64_t quantity      = body.value("quantity", 0LL);
-
-            // Convert symbol to uppercase
-            std::transform(symbolStr.begin(), symbolStr.end(),
-                           symbolStr.begin(), ::toupper);
-            std::transform(sideStr.begin(), sideStr.end(),
-                           sideStr.begin(), ::toupper);
-            std::transform(typeStr.begin(), typeStr.end(),
-                           typeStr.begin(), ::toupper);
-
-            int64_t price = 0;
-            if (body.contains("price") && !body["price"].is_null()) {
-                if (body["price"].is_string()) {
-                    price = price_to_fixed(body["price"].get<std::string>());
-                } else {
-                    price = price_to_fixed(body["price"].get<double>());
-                }
-            }
-
-            int64_t stopPrice = 0;
-            if (body.contains("stopPrice") && !body["stopPrice"].is_null()) {
-                if (body["stopPrice"].is_string()) {
-                    stopPrice = price_to_fixed(body["stopPrice"].get<std::string>());
-                } else {
-                    stopPrice = price_to_fixed(body["stopPrice"].get<double>());
-                }
-            }
-
-            Order order = Order::create(
-                claims.accountId, symbolStr,
-                order_side_from_string(sideStr),
-                order_type_from_string(typeStr),
-                price, stopPrice, quantity);
-
-            auto trades = engine_.submit(order);
-
-            // Build response
-            nlohmann::json resp;
-            resp["orderId"]     = order.orderId;
-            resp["status"]      = titanx::to_string(order.status);
-            resp["tradesCount"] = trades.size();
-            resp["trades"]      = nlohmann::json::array();
-            for (const auto& t : trades) {
-                resp["trades"].push_back({
-                    {"tradeId", t.tradeId},
-                    {"price", price_to_string(t.price)},
-                    {"quantity", t.quantity}
-                });
-            }
-
-            spdlog::info("Order {} submitted by {}, {} trade(s)",
-                         order.orderId, claims.accountId, trades.size());
-
-            auto r = crow::response(200, resp.dump());
-            r.set_header("Content-Type", "application/json");
-            return r;
-
-        } catch (const std::exception& e) {
-            return crow::response(400,
-                nlohmann::json({{"error", "INVALID_REQUEST"},
-                                {"message", e.what()}}).dump());
+            const auto body = json::parse(req.body);
+            const auto& quantity = body.at("quantity");
+            if (!quantity.is_number_integer() || quantity < 1 || quantity > 20000)
+                return respond(400, {{"error", "INVALID_QUANTITY"}});
+            const auto order = Order::create(claims.accountId, normalizeSymbol(body.at("symbol")),
+                order_side_from_string(body.at("side")), order_type_from_string(body.at("type")),
+                getPrice(body, "price"), getPrice(body, "stopPrice"), quantity.get<int64_t>());
+            const auto started = SteadyClock::now();
+            const auto submission = engine_.submitDetailed(order);
+            const auto elapsed = SteadyClock::now() - started;
+            const auto seconds = std::chrono::duration<double>(elapsed).count();
+            for (size_t i = 0; i < latencyBounds_.size(); ++i)
+                if (seconds <= latencyBounds_[i]) ++latencyBuckets_[i];
+            latencyNanos_ += std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+            ++latencyCount_;
+            auto trades = json::array();
+            for (const auto& t : submission.trades)
+                trades.push_back({{"tradeId", t.tradeId}, {"price", price_to_string(t.price)}, {"quantity", t.quantity}});
+            return respond(submission.status == OrderStatus::REJECTED ? 422 : 200, {
+                {"orderId", order.orderId}, {"status", to_string(submission.status)},
+                {"reason", submission.reason}, {"trades", trades}});
+        } catch (const std::invalid_argument&) {
+            return respond(400, {{"error", "INVALID_REQUEST"}});
+        } catch (const json::exception&) {
+            return respond(400, {{"error", "INVALID_REQUEST"}});
+        } catch (const std::exception&) {
+            return respond(503, {{"error", "ORDER_UNAVAILABLE"}});
         }
     });
 
-    // ---- DELETE /api/v1/orders/:orderId ----
     CROW_ROUTE(app_, "/api/v1/orders/<string>").methods(crow::HTTPMethod::DELETE)
     ([this](const crow::request& req, const std::string& orderId) {
-        auto [authed, claims] = authenticate(req);
-        if (!authed) {
-            return crow::response(401,
-                nlohmann::json({{"error", "UNAUTHORIZED"}}).dump());
+        const auto claims = authenticate(req);
+        if (!claims.valid) return respond(401, {{"error", "UNAUTHORIZED"}});
+        if (!permitted(claims, "TRADE")) return respond(403, {{"error", "FORBIDDEN"}});
+        if (!rateLimiter_.tryAcquire(claims.accountId, "cancel")) return respond(429, {{"error", "RATE_LIMIT"}});
+        const auto* symbol = req.url_params.get("symbol");
+        if (!symbol || orderId.size() != 36) return respond(400, {{"error", "INVALID_REQUEST"}});
+        try {
+            if (!engine_.cancel(normalizeSymbol(symbol), orderId, claims.accountId))
+                return respond(404, {{"error", "ORDER_NOT_FOUND"}});
+            return respond(200, {{"orderId", orderId}, {"status", "CANCELLED"}});
+        } catch (const std::invalid_argument&) {
+            return respond(400, {{"error", "INVALID_REQUEST"}});
+        } catch (const std::exception&) {
+            return respond(503, {{"error", "ORDER_UNAVAILABLE"}});
         }
-
-        // Get symbol from query param
-        auto symbolParam = req.url_params.get("symbol");
-        if (!symbolParam) {
-            return crow::response(400,
-                nlohmann::json({{"error", "MISSING_PARAM"},
-                                {"message", "symbol query parameter required"}}).dump());
-        }
-
-        std::string symbol = symbolParam;
-        std::transform(symbol.begin(), symbol.end(), symbol.begin(), ::toupper);
-
-        bool cancelled = engine_.cancel(symbol, orderId);
-        if (cancelled) {
-            auto r = crow::response(200,
-                nlohmann::json({{"orderId", orderId},
-                                {"status", "CANCELLED"}}).dump());
-            r.set_header("Content-Type", "application/json");
-            return r;
-        }
-
-        return crow::response(404,
-            nlohmann::json({{"error", "ORDER_NOT_FOUND"},
-                            {"orderId", orderId}}).dump());
     });
 
-    // ---- GET /api/v1/orderbook/:symbol ----
-    CROW_ROUTE(app_, "/api/v1/orderbook/<string>").methods(crow::HTTPMethod::GET)
+    CROW_ROUTE(app_, "/api/v1/orderbook/<string>")
     ([this](const crow::request& req, const std::string& symbol) {
+        if (!rateLimiter_.tryAcquire("global", "book")) return respond(429, {{"error", "RATE_LIMIT"}});
         int depth = 10;
-        auto depthParam = req.url_params.get("depth");
-        if (depthParam) {
-            depth = std::atoi(depthParam);
-            if (depth <= 0) depth = 10;
+        if (const auto* input = req.url_params.get("depth")) {
+            std::string_view value(input);
+            auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), depth);
+            if (error != std::errc{} || end != value.data() + value.size() || depth < 1 || depth > 100)
+                return respond(400, {{"error", "INVALID_DEPTH"}});
         }
-
-        std::string upperSymbol = symbol;
-        std::transform(upperSymbol.begin(), upperSymbol.end(),
-                       upperSymbol.begin(), ::toupper);
-
-        auto snapshot = engine_.getSnapshot(upperSymbol, depth);
-        if (snapshot) {
-            auto r = crow::response(200, snapshot->to_json().dump());
-            r.set_header("Content-Type", "application/json");
-            return r;
+        try {
+            auto book = engine_.getSnapshot(normalizeSymbol(symbol), depth);
+            return book ? respond(200, book->to_json()) : respond(404, {{"error", "SYMBOL_NOT_FOUND"}});
+        } catch (const std::invalid_argument&) {
+            return respond(400, {{"error", "INVALID_SYMBOL"}});
         }
-
-        return crow::response(404,
-            nlohmann::json({{"error", "SYMBOL_NOT_FOUND"},
-                            {"symbol", symbol}}).dump());
     });
 
-    // ---- GET /api/v1/health ----
-    CROW_ROUTE(app_, "/api/v1/health").methods(crow::HTTPMethod::GET)
-    ([this](const crow::request&) {
-        nlohmann::json resp;
-        resp["status"]  = engine_.isHalted() ? "HALTED" : "RUNNING";
-        resp["halted"]  = engine_.isHalted();
-
-        auto cbStatus = circuitBreaker_.haltStatus();
-        nlohmann::json cbJson;
-        for (const auto& [sym, halted] : cbStatus) {
-            cbJson[sym] = halted;
-        }
-        resp["circuitBreakers"] = cbJson;
-
-        auto r = crow::response(200, resp.dump());
-        r.set_header("Content-Type", "application/json");
-        return r;
+    CROW_ROUTE(app_, "/api/v1/health")([this] {
+        const auto ready = ready_();
+        return respond(ready ? 200 : 503, {{"ready", ready}, {"halted", engine_.isHalted()},
+                                             {"circuitBreakers", circuitBreaker_.haltStatus()}});
     });
 
-    // ---- POST /api/v1/admin/halt ----
+    CROW_ROUTE(app_, "/metrics")([this] {
+        std::ostringstream metrics;
+        metrics << "# TYPE titanx_orders_checked_total counter\ntitanx_orders_checked_total " << risk_.totalChecked()
+                << "\n# TYPE titanx_orders_rejected_total counter\ntitanx_orders_rejected_total " << risk_.totalRejected()
+                << "\n# TYPE titanx_order_fills_total counter\ntitanx_order_fills_total " << engine_.totalFills()
+                << "\n# TYPE titanx_requests_rate_limited_total counter\ntitanx_requests_rate_limited_total " << rateLimiter_.totalLimited()
+                << "\n# TYPE titanx_journal_ready gauge\ntitanx_journal_ready " << ready_()
+                << "\n# TYPE titanx_engine_halted gauge\ntitanx_engine_halted " << engine_.isHalted() << "\n";
+        metrics << "# TYPE titanx_submission_latency_seconds histogram\n";
+        const auto count = latencyCount_.load();
+        uint64_t preceding = 0;
+        for (size_t i = 0; i < latencyBounds_.size(); ++i) {
+            preceding = std::clamp(latencyBuckets_[i].load(), preceding, count);
+            metrics << "titanx_submission_latency_seconds_bucket{le=\"" << latencyBounds_[i]
+                    << "\"} " << preceding << '\n';
+        }
+        metrics << "titanx_submission_latency_seconds_bucket{le=\"+Inf\"} " << count
+                << "\ntitanx_submission_latency_seconds_count " << count
+                << "\ntitanx_submission_latency_seconds_sum " << latencyNanos_.load() / 1e9 << '\n';
+        crow::response reply(metrics.str());
+        reply.set_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+        return reply;
+    });
+
+    auto admin = [this](const crow::request& req, bool halt) {
+        const auto claims = authenticate(req);
+        if (!claims.valid) return respond(401, {{"error", "UNAUTHORIZED"}});
+        if (!permitted(claims, "ADMIN")) return respond(403, {{"error", "FORBIDDEN"}});
+        if (!rateLimiter_.tryAcquire(claims.accountId, "admin")) return respond(429, {{"error", "RATE_LIMIT"}});
+        try {
+            if (halt) engine_.halt();
+            else engine_.resume();
+            return respond(200, {{"halted", engine_.isHalted()}});
+        } catch (const std::exception&) {
+            return respond(503, {{"error", "JOURNAL_UNAVAILABLE"}});
+        }
+    };
     CROW_ROUTE(app_, "/api/v1/admin/halt").methods(crow::HTTPMethod::POST)
-    ([this](const crow::request& req) {
-        auto [authed, claims] = authenticate(req);
-        if (!authed) {
-            return crow::response(401,
-                nlohmann::json({{"error", "UNAUTHORIZED"}}).dump());
-        }
-
-        engine_.halt();
-        spdlog::warn("GLOBAL HALT activated by {}", claims.accountId);
-
-        auto r = crow::response(200,
-            nlohmann::json({{"status", "HALTED"},
-                            {"activatedBy", claims.accountId}}).dump());
-        r.set_header("Content-Type", "application/json");
-        return r;
-    });
-
-    // ---- POST /api/v1/admin/resume ----
+    ([admin](const crow::request& req) { return admin(req, true); });
     CROW_ROUTE(app_, "/api/v1/admin/resume").methods(crow::HTTPMethod::POST)
-    ([this](const crow::request& req) {
-        auto [authed, claims] = authenticate(req);
-        if (!authed) {
-            return crow::response(401,
-                nlohmann::json({{"error", "UNAUTHORIZED"}}).dump());
-        }
-
-        engine_.resume();
-        spdlog::info("Engine resumed by {}", claims.accountId);
-
-        auto r = crow::response(200,
-            nlohmann::json({{"status", "RUNNING"}}).dump());
-        r.set_header("Content-Type", "application/json");
-        return r;
-    });
+    ([admin](const crow::request& req) { return admin(req, false); });
 }
 
 void HttpServer::start() {
-    spdlog::info("TitanX HTTP server starting on port {}", port_);
-    app_.port(port_)
-        .multithreaded()
-        .run();
+    app_.bindaddr(bindAddress_).port(port_).multithreaded().run();
 }
-
-void HttpServer::stop() {
-    app_.stop();
-}
+void HttpServer::stop() { app_.stop(); }
 
 } // namespace titanx

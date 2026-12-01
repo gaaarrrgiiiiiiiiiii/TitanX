@@ -5,6 +5,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 
 namespace titanx {
 
@@ -26,7 +28,8 @@ namespace titanx {
 class CircuitBreaker {
 public:
     // Called by RiskEngine after every trade
-    void recordTrade(const std::string& symbol, int64_t tradePrice);
+    void recordTrade(const std::string& symbol, int64_t tradePrice,
+        std::chrono::system_clock::time_point time = std::chrono::system_clock::now());
 
     void haltSymbol(const std::string& symbol, const std::string& reason);
     void resumeSymbol(const std::string& symbol);
@@ -47,7 +50,7 @@ private:
 
     // Per-symbol: reference price and window start
     std::unordered_map<std::string, int64_t> referencePrice_;
-    std::unordered_map<std::string, std::chrono::steady_clock::time_point> windowStart_;
+    std::unordered_map<std::string, std::chrono::system_clock::time_point> windowStart_;
 
     mutable std::mutex mutex_; // protects map-level operations
 };

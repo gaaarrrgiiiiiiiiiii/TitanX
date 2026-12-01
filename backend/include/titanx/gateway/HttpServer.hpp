@@ -8,6 +8,7 @@
 #include <crow.h>
 #include <string>
 #include <cstdint>
+#include <array>
 
 namespace titanx {
 
@@ -34,7 +35,8 @@ public:
                CircuitBreaker& circuitBreaker,
                JwtTokenService& jwtService,
                TokenBucketRateLimiter& rateLimiter,
-               uint16_t port = 8081);
+               RiskEngine& risk, std::function<bool()> ready,
+               uint16_t port = 8081, std::string bindAddress = "127.0.0.1");
 
     void start();
     void stop();
@@ -45,13 +47,21 @@ private:
     JwtTokenService&        jwtService_;
     TokenBucketRateLimiter& rateLimiter_;
     uint16_t                port_;
+    std::string bindAddress_;
+    RiskEngine& risk_;
+    std::function<bool()> ready_;
+    static constexpr std::array<double, 8> latencyBounds_{
+        .00001, .00005, .0001, .0005, .001, .005, .01, .05};
+    std::array<std::atomic<uint64_t>, latencyBounds_.size()> latencyBuckets_{};
+    std::atomic<uint64_t> latencyCount_{0};
+    std::atomic<uint64_t> latencyNanos_{0};
 
     crow::SimpleApp app_;
 
     void setupRoutes();
 
     // JWT middleware helper
-    std::pair<bool, JwtClaims> authenticate(const crow::request& req);
+    JwtClaims authenticate(const crow::request& req);
 };
 
 } // namespace titanx

@@ -6,6 +6,7 @@ import org.springframework.stereotype.Component;
 
 import javax.crypto.SecretKey;
 import java.time.Instant;
+import java.nio.charset.StandardCharsets;
 import java.util.Date;
 import java.util.List;
 
@@ -35,9 +36,15 @@ public class JwtTokenService {
     private static final long ACCESS_TOKEN_TTL_SECONDS  = 15 * 60;        // 15 minutes
     private static final long REFRESH_TOKEN_TTL_SECONDS = 24 * 60 * 60;   // 24 hours
 
-    // In production: load from environment variable or AWS Secrets Manager
-    private final SecretKey signingKey = Keys.hmacShaKeyFor(
-            "titanx-secret-key-minimum-256-bits-for-hs256!!".getBytes());
+    private final SecretKey signingKey;
+
+    public JwtTokenService() {
+        String secret = System.getenv("TITANX_LEGACY_JWT_SECRET");
+        if (secret == null || secret.getBytes(StandardCharsets.UTF_8).length < 32) {
+            throw new IllegalStateException("TITANX_LEGACY_JWT_SECRET must be at least 32 bytes");
+        }
+        signingKey = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+    }
 
     public String generateAccessToken(String accountId, List<String> permissions) {
         Instant now = Instant.now();
@@ -67,6 +74,7 @@ public class JwtTokenService {
     public Claims validateAndExtract(String token) {
         return Jwts.parser()
                 .verifyWith(signingKey)
+                .require("tokenType", "ACCESS")
                 .build()
                 .parseSignedClaims(token)
                 .getPayload();

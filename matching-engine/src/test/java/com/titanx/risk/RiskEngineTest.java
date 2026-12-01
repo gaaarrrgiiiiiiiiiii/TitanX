@@ -1,6 +1,7 @@
 package com.titanx.risk;
 
 import com.titanx.model.*;
+import com.titanx.model.Order;
 import org.junit.jupiter.api.*;
 
 import java.math.BigDecimal;

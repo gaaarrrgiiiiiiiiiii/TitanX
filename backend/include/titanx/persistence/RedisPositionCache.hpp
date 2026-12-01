@@ -2,6 +2,8 @@
 
 #include <string>
 #include <unordered_map>
+#include <cstdint>
+#include <mutex>
 
 // Forward declare hiredis types
 struct redisContext;
@@ -35,6 +37,7 @@ public:
     // ---- Position tracking ----
     void updatePosition(const std::string& accountId,
                         const std::string& symbol, int64_t delta);
+    void setPosition(const std::string& accountId, const std::string& symbol, int64_t quantity);
     int64_t getPosition(const std::string& accountId,
                         const std::string& symbol);
 
@@ -49,6 +52,7 @@ public:
 
 private:
     redisContext* ctx_;
+    std::mutex mutex_;
 
     std::string positionKey(const std::string& accountId,
                             const std::string& symbol) const;

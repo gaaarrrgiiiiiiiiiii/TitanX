@@ -1,78 +1,57 @@
 {
-  "__inputs": [
-    {
-      "name": "DS_PROMETHEUS",
-      "label": "Prometheus",
-      "description": "",
-      "type": "datasource",
-      "pluginId": "prometheus"
-    }
-  ],
   "title": "TitanX Matching Engine",
-  "uid":  "titanx-engine",
-  "tags": ["titanx", "trading", "matching-engine"],
+  "uid": "titanx-engine",
+  "tags": ["titanx", "matching-engine"],
   "schemaVersion": 39,
+  "refresh": "5s",
+  "time": {"from": "now-15m", "to": "now"},
   "panels": [
     {
       "id": 1,
-      "title": "Order Throughput (orders/sec)",
+      "title": "Order activity per second",
       "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "datasource": {"type": "prometheus", "uid": "titanx-prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
       "targets": [
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "rate(titanx_orders_submitted_total[1m])",
-          "legendFormat": "orders/sec"
-        }
+        {"refId": "A", "expr": "rate(titanx_orders_checked_total[1m])", "legendFormat": "Risk checks"},
+        {"refId": "B", "expr": "rate(titanx_orders_rejected_total[1m])", "legendFormat": "Risk rejections"},
+        {"refId": "C", "expr": "rate(titanx_order_fills_total[1m])", "legendFormat": "Fills"}
       ]
     },
     {
       "id": 2,
-      "title": "Matching Latency p50 / p95 / p99 (µs)",
+      "title": "Submission latency",
+      "description": "Engine decision time, including command persistence when applicable.",
       "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "datasource": {"type": "prometheus", "uid": "titanx-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
       "targets": [
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.50, rate(titanx_order_matching_latency_seconds_bucket[1m])) * 1e6",
-          "legendFormat": "p50"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.95, rate(titanx_order_matching_latency_seconds_bucket[1m])) * 1e6",
-          "legendFormat": "p95"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.99, rate(titanx_order_matching_latency_seconds_bucket[1m])) * 1e6",
-          "legendFormat": "p99"
-        }
+        {"refId": "A", "expr": "histogram_quantile(0.50, sum by (le) (rate(titanx_submission_latency_seconds_bucket[1m])))", "legendFormat": "p50"},
+        {"refId": "B", "expr": "histogram_quantile(0.95, sum by (le) (rate(titanx_submission_latency_seconds_bucket[1m])))", "legendFormat": "p95"},
+        {"refId": "C", "expr": "histogram_quantile(0.99, sum by (le) (rate(titanx_submission_latency_seconds_bucket[1m])))", "legendFormat": "p99"}
       ]
     },
     {
       "id": 3,
-      "title": "Rate Limited Orders (rejected/sec)",
-      "type": "stat",
-      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 8 },
+      "title": "Requests rate limited per second",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "titanx-prometheus"},
+      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 8},
       "targets": [
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "rate(titanx_orders_rate_limited_total[1m])",
-          "legendFormat": "rate limited/sec"
-        }
+        {"refId": "A", "expr": "rate(titanx_requests_rate_limited_total[1m])", "legendFormat": "Rate limited"}
       ]
     },
     {
       "id": 4,
-      "title": "JVM GC Pause Time (ms)",
+      "title": "Engine and journal state",
       "type": "timeseries",
-      "gridPos": { "h": 4, "w": 12, "x": 6, "y": 8 },
+      "datasource": {"type": "prometheus", "uid": "titanx-prometheus"},
+      "gridPos": {"h": 7, "w": 12, "x": 12, "y": 8},
       "targets": [
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "rate(jvm_gc_pause_seconds_sum[1m]) * 1000",
-          "legendFormat": "GC pause ms/sec"
-        }
+        {"refId": "A", "expr": "up{job=\"titanx\"}", "legendFormat": "Metrics available"},
+        {"refId": "B", "expr": "titanx_journal_ready", "legendFormat": "Journal ready"},
+        {"refId": "C", "expr": "titanx_engine_halted", "legendFormat": "Global halt"}
       ]
     }
   ]

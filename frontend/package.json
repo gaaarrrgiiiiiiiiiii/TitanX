@@ -1,0 +1,14 @@
+{
+  "name": "titanx-scheduler",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "worker": "node load-worker.mjs",
+    "test": "node --test scheduler.test.mjs http.test.mjs load-lab.test.mjs"
+  },
+  "dependencies": {
+    "bullmq": "6.7.10",
+    "ioredis": "6.1.0"
+  }
+}

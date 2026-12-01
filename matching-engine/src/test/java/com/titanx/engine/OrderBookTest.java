@@ -1,6 +1,7 @@
 package com.titanx.engine;
 
 import com.titanx.model.*;
+import com.titanx.model.Order;
 import com.titanx.risk.CircuitBreaker;
 import com.titanx.risk.RiskEngine;
 import org.junit.jupiter.api.*;

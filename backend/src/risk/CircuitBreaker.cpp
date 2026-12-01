@@ -4,10 +4,9 @@
 
 namespace titanx {
 
-void CircuitBreaker::recordTrade(const std::string& symbol, int64_t tradePrice) {
+void CircuitBreaker::recordTrade(const std::string& symbol, int64_t tradePrice,
+                                 std::chrono::system_clock::time_point now) {
     std::lock_guard<std::mutex> guard(mutex_);
-
-    auto now = std::chrono::steady_clock::now();
 
     auto refIt = referencePrice_.find(symbol);
     auto winIt = windowStart_.find(symbol);
@@ -33,14 +32,17 @@ void CircuitBreaker::recordTrade(const std::string& symbol, int64_t tradePrice) 
     int64_t refPrice = refIt->second;
     if (refPrice == 0) return;
 
-    int64_t absDiff = std::abs(tradePrice - refPrice);
-    int64_t pctMoveBps = (absDiff * 10000) / refPrice; // basis points
+    auto pctMoveBps = std::abs((static_cast<long double>(tradePrice) - refPrice)
+                               * 10000 / refPrice);
 
     if (pctMoveBps > HALT_THRESHOLD_BPS) {
         double pctMove = static_cast<double>(pctMoveBps) / 100.0;
         std::string reason = "Price moved " + std::to_string(pctMove) +
             "% in " + std::to_string(WINDOW_SECONDS) + "s";
-        haltSymbol(symbol, reason);
+        auto& flag = symbolHalts_[symbol];
+        if (!flag) flag = std::make_unique<HaltFlag>();
+        flag->halted.store(true, std::memory_order_relaxed);
+        spdlog::warn("CIRCUIT BREAKER TRIGGERED on {} — {}", symbol, reason);
     }
 }
 

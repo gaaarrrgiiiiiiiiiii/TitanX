@@ -1,0 +1,33 @@
+x-scheduler: &scheduler
+  build:
+    context: ..
+    dockerfile: backend/Dockerfile
+    target: dashboard
+  environment:
+    TITANX_REDIS_URL: redis://redis:6379
+  depends_on:
+    redis:
+      condition: service_healthy
+
+services:
+  dashboard:
+    <<: *scheduler
+    ports: ["127.0.0.1:4173:4173"]
+
+  worker:
+    <<: *scheduler
+    command: ["node", "frontend/load-worker.mjs"]
+
+  redis:
+    image: redis:7.2-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "64mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - queue-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+volumes:
+  queue-data:

@@ -58,7 +58,7 @@ std::vector<Trade> OrderBook::matchMarket(const Order& aggressor) {
                     levelQueue.push_front(updatedPassive); // put back if partial
                     orderIndex_[updatedPassive.orderId] = updatedPassive;
                 } else {
-                    orderIndex_.erase(passive.orderId);
+                    orderIndex_.erase(updatedPassive.orderId);
                 }
             }
 
@@ -119,7 +119,7 @@ std::vector<Trade> OrderBook::matchLimit(const Order& aggressor) {
                     levelQueue.push_front(updatedPassive);
                     orderIndex_[updatedPassive.orderId] = updatedPassive;
                 } else {
-                    orderIndex_.erase(passive.orderId);
+                    orderIndex_.erase(updatedPassive.orderId);
                 }
             }
 
@@ -210,6 +210,25 @@ bool OrderBook::removeFromBook(const std::string& orderId) {
     }
 
     return true;
+}
+
+const Order* OrderBook::findOrder(const std::string& orderId) const {
+    auto it = orderIndex_.find(orderId);
+    return it == orderIndex_.end() ? nullptr : &it->second;
+}
+
+int64_t OrderBook::marketRiskPrice(const Order& order) const {
+    if (order.isSell()) return bids_.empty() ? 0 : bids_.begin()->first;
+    int64_t remaining = order.quantity;
+    int64_t price = 0;
+    for (const auto& [levelPrice, queue] : asks_) {
+        price = levelPrice;
+        for (const auto& resting : queue) {
+            remaining -= std::min(remaining, resting.remainingQuantity);
+            if (remaining == 0) return price;
+        }
+    }
+    return price;
 }
 
 // ---------------------------------------------------------------

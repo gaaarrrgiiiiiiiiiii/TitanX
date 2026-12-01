@@ -8,6 +8,9 @@
 #include <string>
 #include <chrono>
 #include <optional>
+#include <cmath>
+#include <cstdint>
+#include <stdexcept>
 
 namespace titanx {
 
@@ -32,15 +35,30 @@ namespace titanx {
 
 // Price scale: 1 unit = 10^-8 dollars (8 decimal places)
 static constexpr int64_t PRICE_SCALE = 100'000'000LL;
+static constexpr int64_t MAX_PRICE_FIXED = 5'000'000LL * PRICE_SCALE;
 
 // Convert a double price to fixed-point (for input parsing)
 inline int64_t price_to_fixed(double price) {
-    return static_cast<int64_t>(price * PRICE_SCALE + 0.5);
+    if (!std::isfinite(price) || price < 0 ||
+        price > static_cast<double>(MAX_PRICE_FIXED) / PRICE_SCALE)
+        throw std::invalid_argument("Price outside supported range");
+    return std::llround(price * PRICE_SCALE);
 }
 
 // Convert a string price to fixed-point
 inline int64_t price_to_fixed(const std::string& price_str) {
-    return price_to_fixed(std::stod(price_str));
+    const auto decimal = price_str.find('.');
+    const auto whole = price_str.substr(0, decimal);
+    const auto fraction = decimal == std::string::npos ? std::string{} : price_str.substr(decimal + 1);
+    if (whole.empty() || whole.size() > 7 || fraction.size() > 8 ||
+        (decimal != std::string::npos && fraction.empty()) ||
+        whole.find_first_not_of("0123456789") != std::string::npos ||
+        fraction.find_first_not_of("0123456789") != std::string::npos)
+        throw std::invalid_argument("Price must be a decimal with at most eight fractional digits");
+    auto fixed = std::stoll(whole) * PRICE_SCALE;
+    if (!fraction.empty()) fixed += std::stoll(fraction + std::string(8 - fraction.size(), '0'));
+    if (fixed > MAX_PRICE_FIXED) throw std::invalid_argument("Price outside supported range");
+    return fixed;
 }
 
 // Convert fixed-point back to double (for output formatting)
@@ -50,9 +68,13 @@ inline double fixed_to_price(int64_t fixed) {
 
 // Format fixed-point as string with 2 decimal places
 inline std::string price_to_string(int64_t fixed) {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.2f", fixed_to_price(fixed));
-    return buf;
+    char fraction[10];
+    std::snprintf(fraction, sizeof(fraction), "%08lld",
+                  static_cast<long long>(std::abs(fixed % PRICE_SCALE)));
+    std::string decimals(fraction);
+    while (decimals.size() > 2 && decimals.back() == '0') decimals.pop_back();
+    const auto whole = fixed / PRICE_SCALE;
+    return (fixed < 0 && whole == 0 ? "-" : "") + std::to_string(whole) + "." + decimals;
 }
 
 using SteadyClock = std::chrono::steady_clock;

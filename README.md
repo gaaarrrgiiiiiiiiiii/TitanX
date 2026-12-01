@@ -1,222 +1,172 @@
-# TitanX — High-Performance Order Matching Engine
+# TitanX Job Scheduler
 
-> C++17 matching engine with deterministic sub-microsecond latency. Modelled after the systems at Jane Street, Citadel, and Goldman Sachs Strats.
+TitanX shows how an e-commerce system schedules work when requests arrive faster than workers can handle them. The dashboard lets you step through job dependencies, then run the same kinds of commands through Redis and watch four workers pick up jobs in real time.
 
-[![C++17](https://img.shields.io/badge/C%2B%2B-17-blue?logo=cplusplus)](https://en.cppreference.com/w/cpp/17)
-[![CMake](https://img.shields.io/badge/CMake-3.20+-green?logo=cmake)](https://cmake.org/)
-[![Redis](https://img.shields.io/badge/Redis-7.2-red?logo=redis)](https://redis.io/)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-blue?logo=postgresql)](https://www.postgresql.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+| View | What you can demonstrate |
+| --- | --- |
+| **Job flow** | Step through a deterministic checkout, see why jobs wait for prerequisites, and watch eligible agents pick them up. |
+| **Redis load lab** | Compare normal traffic with a flash-sale burst. Follow the queue, individual worker assignments, retry backoff, and per-run latency. |
 
----
+The store events and job effects are synthetic. BullMQ, Redis admission, job dispatch, worker concurrency, and retry scheduling are live in the load lab.
 
-## What is this?
+## Screenshots
 
-An order matching engine is the core piece of infrastructure every exchange runs. When you submit a trade on NASDAQ, a matching engine decides in microseconds whether it fills against a resting order or sits in the book. TitanX solves that problem from first principles — starting from a Java implementation and then rewriting the entire backend in C++ to achieve deterministic, zero-GC latency.
+### Job flow
 
----
+![TitanX Job flow dashboard showing queue metrics, command sources, agent assignments, and job activity](docs/screenshots/job-flow.png)
 
-## Architecture
+### Live Redis dispatch
 
-```
-Client
-  │
-  ▼ HTTPS + JWT
-┌──────────────────────────────────────┐
-│  Crow HTTP Server (port 8081)        │
-│  TokenBucket rate limiter (100/sec)  │
-└───────────────────┬──────────────────┘
-                    │
-                    ▼
-┌──────────────────────────────────────┐
-│  RiskEngine  (pre-trade, 6 checks)   │
-│  CircuitBreaker (5% / 60s halt)      │
-└───────────────────┬──────────────────┘
-                    │
-                    ▼
-┌──────────────────────────────────────┐
-│  MatchingEngine                      │
-│  per-symbol std::shared_mutex        │
-│  std::atomic<bool> global halt       │
-│                                      │
-│  OrderBook[AAPL]  OrderBook[GOOG]... │
-│  bids: std::map (desc) + std::deque  │
-│  asks: std::map (asc)  + std::deque  │
-└────────┬─────────────────────────────┘
-         │ async, non-blocking
-    ┌────┴────┐
-    ▼         ▼
-PostgreSQL  Redis
-(events)    (positions + pub/sub)
-```
+![TitanX during a flash sale with 42 ready jobs and four workers processing four distinct jobs](docs/screenshots/redis-live-dispatch.png)
 
----
+<details>
+<summary>Mobile layout</summary>
 
-## Key Design Decisions
+<img src="docs/screenshots/mobile-job-flow.png" alt="TitanX Job flow dashboard on a mobile screen" width="390">
 
-### 1. Fixed-Point Prices (`int64_t`, scale 10⁸)
+</details>
 
-Every price is stored as a 64-bit integer. `$150.00` → `15_000_000_000`. Integer comparison is a single CPU instruction — no heap allocation, no floating-point imprecision, no `BigDecimal` overhead. This is what CME, LMAX, and Citadel use internally.
+## Quick start
 
-### 2. Per-Symbol `std::shared_mutex`
+Use Node.js 22 or later. From the repository root, start the browser simulation with:
 
-`AAPL` and `GOOG` match concurrently. Write operations (submit, cancel) take an exclusive lock; read queries (market data snapshots) take a shared lock — multiple readers run in parallel.
+~~~bash
+node frontend/server.mjs
+~~~
 
-### 3. `std::map<int64_t, std::deque<Order>>` Order Book
+Open [Job flow](http://localhost:4173/). **Step** advances one tick. **Run scenario** advances automatically. **Reset** restores the starting state. To add work, select a source.
 
-- `std::map` with `std::greater<>` for bids (descending) — best bid is always `begin()`
-- `std::map` with default comparator for asks (ascending) — best ask is always `begin()`
-- `std::deque<Order>` per price level — FIFO, price-time priority (NYSE/NASDAQ/CME standard)
-- `std::unordered_map<string, Order>` cancel index — O(1) cancellation
+| Source | Scheduled work |
+| --- | --- |
+| Storefront checkout | Verify payment → reserve stock → create shipment → send confirmation |
+| Warehouse webhook | Sync inventory. The first attempt times out and the job retries after a delay. |
+| Support inbox | Record a refund for a fulfilled order. |
+| Scheduled task | Refresh the store catalog. |
 
-### 4. Async Event Persistence
+### Start the full Redis lab
 
-The matching hot path never touches disk. `EventStore::append()` pushes to a `std::queue`; a dedicated writer thread drains it via `std::condition_variable` and calls libpq. P99 matching latency is unaffected by PostgreSQL write time.
+With Docker and Compose:
 
-### 5. Pre-Trade Risk (6 checks)
+~~~bash
+docker compose -f infra/scheduler-compose.yml up --build
+~~~
 
-| Check | Limit | Code |
-|---|---|---|
-| Circuit breaker | 5% move in 60s | `CIRCUIT_BREAKER_HALT` |
-| Duplicate order ID | — | `DUPLICATE_ORDER_ID` |
-| Notional | > $5M | `NOTIONAL_LIMIT_EXCEEDED` |
-| Position | > 10K shares net | `POSITION_LIMIT_EXCEEDED` |
-| Fat-finger | > 10% from last trade | `FAT_FINGER_PRICE_DEVIATION` |
-| Self-trade | Same account both sides | `SELF_TRADE_PREVENTION` |
+Open [Redis load lab](http://localhost:4173/load-lab). Compose starts Redis, the dashboard API, and the worker process. It binds the dashboard to loopback, keeps Redis on the internal network, and uses a Redis volume with append-only persistence.
 
----
+You can also connect a local Redis instance manually. Install dependencies with:
 
-## Performance
+~~~bash
+npm ci --prefix frontend
+~~~
 
-| Metric | Java (original) | C++ (this) |
-|---|---|---|
-| P50 latency | ~12 µs | < 1 µs |
-| P99 latency | ~127 µs | < 10 µs |
-| Throughput (4 threads) | ~1,700 orders/sec | ~240,000 orders/sec |
-| GC pauses | ~1ms (ZGC) | Zero |
+Set the same Redis URL in two terminals. In the first terminal run the dashboard:
 
-Run the built-in simulation:
+~~~bash
+export TITANX_REDIS_URL=redis://127.0.0.1:6379
+node frontend/server.mjs
+~~~
 
-```bash
-./build/titanx_simulation
-```
+In the second terminal run the workers:
 
----
+~~~bash
+export TITANX_REDIS_URL=redis://127.0.0.1:6379
+node frontend/load-worker.mjs
+~~~
 
-## Project Structure
+In PowerShell, replace each export line with:
 
-```
-TitanX/
-├── backend/                        # C++17 matching engine + REST API
-│   ├── CMakeLists.txt
-│   ├── vcpkg.json
-│   ├── Dockerfile
-│   ├── include/titanx/
-│   │   ├── model/                  # Order, Trade, enums
-│   │   ├── engine/                 # OrderBook, MatchingEngine
-│   │   ├── risk/                   # RiskEngine, CircuitBreaker, RiskResult
-│   │   ├── event/                  # EventType, OrderEvent, FillEvent
-│   │   ├── persistence/            # EventStore (libpq), RedisPositionCache
-│   │   └── gateway/                # HttpServer (Crow), JwtTokenService, RateLimiter
-│   ├── src/                        # .cpp implementations
-│   ├── tests/                      # Google Test (30 tests)
-│   └── simulation/                 # 100K order load test
-│
-├── matching-engine/                # Original Java 21 implementation (reference)
-├── api-gateway/                    # Original Spring Boot 3 gateway (reference)
-├── frontend/                       # React + Vite dashboard
-├── infra/
-│   ├── docker-compose.yml          # Redis, PostgreSQL, Prometheus, Grafana
-│   ├── schema.sql                  # Append-only event schema
-│   └── prometheus.yml
-└── explanation.md                  # Deep technical walkthrough (interview prep)
-```
+~~~powershell
+$env:TITANX_REDIS_URL = 'redis://127.0.0.1:6379'
+~~~
 
----
+## How scheduling works
 
-## Build & Run
+~~~mermaid
+flowchart LR
+  A[Traffic preset] --> B[Node HTTP API]
+  B --> C{Admission below 48 open jobs?}
+  C -->|Yes| D[(Redis / BullMQ)]
+  C -->|Preset deferred| E[Generator waits two seconds]
+  E --> B
+  C -->|Single API command deferred| F[HTTP 429 with Retry-After]
+  D --> W1[Worker 1]
+  D --> W2[Worker 2]
+  D --> W3[Worker 3]
+  D --> W4[Worker 4]
+  W1 --> H[Per-run metrics and events]
+  W2 --> H
+  W3 --> H
+  W4 --> H
+~~~
 
-### Prerequisites
+The browser simulation assigns eligible jobs by priority and arrival order once their prerequisites succeed. The Redis load lab uses a separate execution path. A Node.js process runs four named BullMQ workers, each with concurrency one. The queue also enforces a global limit of four active workers. When a worker finishes an attempt, it can pull the next eligible job.
 
-- CMake 3.20+, GCC 11+ (or Clang 14+)
-- [vcpkg](https://github.com/microsoft/vcpkg)
-- Docker (for infrastructure)
+The lab caps the combined number of ready, active, delayed, and other unfinished jobs at 48. When the cap is reached, the preset generator holds deferred commands in API memory and retries every two seconds for up to two minutes after the initial burst. Direct API submissions at capacity receive **HTTP 429** with **Retry-After: 2**. A synthetic warehouse timeout also exercises job-level retry with exponential backoff after admission.
 
-### Local Build
+| Preset | Commands | What to look for |
+| --- | ---: | --- |
+| Send one command | 1 | Follow one storefront job from admission to pickup and completion. |
+| Normal traffic | 12 | Watch workers stay mostly available and compare the run p95 with the burst. |
+| Start flash sale | 160 | Watch four active workers, a growing backlog, deferred admission, and the final drain. |
 
-```bash
-cd backend
+### Read the dashboard
 
-# Install dependencies
-export VCPKG_ROOT=/opt/vcpkg
-vcpkg install
+- **Live dispatch** lists the upcoming ready jobs. Four worker cards show current assignments, idle workers, and recent completions.
+- **Open jobs** includes active jobs and jobs in retry backoff. **Awaiting admission** counts commands held outside Redis.
+- **Completed this run** counts successful jobs for the visible run. **Run p95** measures Redis admission to successful completion, including queue time and any job-level retries. Time spent waiting outside Redis is excluded.
+- **Queue pressure** plots samples collected while a dashboard polls the API. The observed peak is the highest sample for the run.
+- **Run events** shows admissions, worker pickups, retries, completions, and deferrals for the visible run.
+- Starting a new run replaces the visible stats and chart. Run summaries and chart samples live in the API process until the next run or a restart.
 
-# Configure + build
-cmake -B build \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_TOOLCHAIN_FILE=$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake
+### API contracts
 
-cmake --build build --parallel $(nproc)
+| Method | Path | Expected behavior |
+| --- | --- | --- |
+| GET | /health | 200 for the dashboard process. |
+| GET | /api/load/snapshot | 200 with queue, worker, and run data. 503 if the broker is unavailable. |
+| POST | /api/load/scenario?preset=normal | 202 for single, normal, or burst. 400 for an unknown preset. 409 during another run. |
+| POST | /api/load/command?source=storefront | 202 when admitted. 400 for an unknown source. 429 with Retry-After at capacity. |
 
-# Run tests
-cd build && ctest --output-on-failure
-```
+## Testing
 
-### Docker (full stack)
+From the repository root, run:
 
-```bash
-cd infra
-docker compose up -d
-```
+~~~bash
+npm ci --prefix frontend
+npm test --prefix frontend
+~~~
 
----
+Set **TITANX_REDIS_URL** to a reachable test Redis instance before running the command to include the full overload, handoff, retry, and run-isolation test. Without Redis configured, that one test is reported as skipped. The test starts its own dashboard and workers using an isolated Redis key prefix.
 
-## REST API
+The [testing guide](docs/testing.md) contains black-box and white-box cases, reproducible steps, expected outcomes, and deployment acceptance checks. GitHub Actions runs the scheduler suites with a Redis service, checks the Vercel build, and runs the C++ and Java reference checks separately.
 
-All endpoints require `Authorization: Bearer <token>` except `/auth/login` and `/health`.
+## Deploy the Vercel preview
 
-```bash
-# Authenticate
-curl -X POST http://localhost:8081/api/v1/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"accountId":"trader1","password":"titan"}'
+Vercel serves the **Job flow** simulator as static assets. The **live Redis load lab** runs on a separate host that can keep the Node API and four BullMQ workers running and reach Redis. The Vercel project configuration builds an explicit static asset list.
 
-# Submit a limit sell
-curl -X POST http://localhost:8081/api/v1/orders \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"symbol":"AAPL","side":"SELL","type":"LIMIT","price":"150.00","quantity":100}'
+1. Import this repository into Vercel. Use the repository root, Node.js 22 or later, and the checked-in Vercel configuration.
+2. Deploy a preview and verify that **Job flow** can step, run, and reset on desktop and mobile.
+3. To link the live lab, run the API, worker process, and Redis on a persistent host. Give the lab an HTTPS address, then set **TITANX_PUBLIC_LAB_URL** in Vercel to its full URL ending in **/load-lab** and redeploy. The deployment shows a handoff page for the lab until that address is configured.
+4. Put the live lab behind access control before allowing remote mutations. Keep the Redis endpoint and credentials private. The Vercel environment variable contains only a public lab URL.
 
-# Submit a matching market buy
-curl -X POST http://localhost:8081/api/v1/orders \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"symbol":"AAPL","side":"BUY","type":"MARKET","quantity":50}'
+Build the Vercel assets locally with:
 
-# Order book snapshot
-curl "http://localhost:8081/api/v1/orderbook/AAPL?depth=5"
+~~~bash
+node scripts/build-vercel.mjs
+~~~
 
-# Health
-curl http://localhost:8081/api/v1/health
-```
+The output directory is **dist/titanx-vercel**. See [Vercel project configuration](https://vercel.com/docs/project-configuration/vercel-json) and [Vercel Functions duration limits](https://vercel.com/docs/functions/configuring-functions/duration).
 
----
+## Repository map
 
-## Technology Stack
+| Path | Purpose |
+| --- | --- |
+| [frontend](frontend/) | Browser simulator, dashboard, HTTP server, queue admission, and worker process. |
+| [infra/scheduler-compose.yml](infra/scheduler-compose.yml) | Dashboard, worker, and Redis services. |
+| [docs/testing.md](docs/testing.md) | Test procedures and acceptance criteria. |
+| [backend](backend/), [api-gateway](api-gateway/), [matching-engine](matching-engine/) | Earlier C++ and Java reference modules. They run independently of the scheduler UI. |
+| [.github/workflows/ci.yml](.github/workflows/ci.yml) | Scheduler, C++, and Java checks. |
 
-| Component | Technology |
-|---|---|
-| HTTP server | Crow (C++ header-only framework) |
-| JSON | nlohmann/json |
-| PostgreSQL client | libpq (official C client) |
-| Redis client | hiredis |
-| JWT | jwt-cpp (HS256) |
-| Logging | spdlog |
-| Tests | Google Test |
-| Dependencies | vcpkg |
-| Observability | Prometheus + Grafana |
-| Infrastructure | Docker Compose |
+## Scope and limits
 
----
-
-*Built to demonstrate systems-level thinking in the same problem space as Goldman Sachs Strats, Citadel, and LMAX Exchange.*
+The dashboard demonstrates bounded admission and observable worker dispatch with one API process. For multiple API replicas, the admission limit needs an atomic shared implementation. Production store integrations also need idempotent effects, durable run state, recovery and replay procedures, authentication, and operational monitoring. Icons are [Lucide](https://lucide.dev/) and distributed with their [license](frontend/lucide-LICENSE.txt).

@@ -71,3 +71,7 @@ dist/
 *.tar.gz
 *.rar
 out/
+frontend/replay.json
+infra/.env
+.env
+.vercel/

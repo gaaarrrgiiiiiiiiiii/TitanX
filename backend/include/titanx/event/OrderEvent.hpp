@@ -21,7 +21,7 @@ namespace titanx {
  *
  * Why event sourcing?
  *   1. Crash recovery — replay events to reconstruct book state
- *   2. Full audit trail — MiFID II and RegNMS compliant
+ *   2. An operational record of order transitions
  *   3. Time-travel queries — "what was the order book at 14:32:07?"
  */
 struct OrderEvent {

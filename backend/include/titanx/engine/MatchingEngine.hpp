@@ -4,88 +4,65 @@
 #include "titanx/event/OrderEvent.hpp"
 #include "titanx/event/FillEvent.hpp"
 #include "titanx/risk/RiskEngine.hpp"
-
-#include <unordered_map>
-#include <shared_mutex>
 #include <atomic>
 #include <functional>
-#include <memory>
-#include <optional>
+#include <shared_mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace titanx {
 
-/**
- * ============================================================
- * TitanX MatchingEngine — Orchestrator (C++17)
- * ============================================================
- *
- * Concurrency Model:
- *   Per-symbol std::shared_mutex — different instruments match
- *   concurrently. All order operations that modify the book acquire
- *   the EXCLUSIVE lock; read queries (market data) use SHARED lock
- *   allowing concurrent reads from multiple WebSocket subscribers.
- *
- *   The next evolution is a Disruptor-based ring buffer per symbol —
- *   that eliminates the lock entirely via single-threaded ring
- *   consumption, achieving sub-microsecond latency.
- *
- * Global kill switch:
- *   std::atomic<bool> — readable on the hot path without any
- *   synchronization overhead. A single atomic load instruction.
- */
+struct Submission {
+    OrderStatus status;
+    std::string reason;
+    std::vector<Trade> trades;
+};
+
 class MatchingEngine {
 public:
     explicit MatchingEngine(RiskEngine& riskEngine);
 
-    // ---- Order submission (main entry point) ----
     std::vector<Trade> submit(const Order& order);
-
-    // ---- Order cancellation ----
-    bool cancel(const std::string& symbol, const std::string& orderId);
-
-    // ---- Read queries (uses shared/read lock) ----
+    Submission submitDetailed(const Order& order);
+    bool cancel(const std::string& symbol, const std::string& orderId,
+                const std::string& accountId = "");
     std::optional<OrderBookSnapshot> getSnapshot(const std::string& symbol, int depth);
 
-    // ---- Control ----
     void halt();
     void resume();
-    bool isHalted() const { return halted_.load(std::memory_order_relaxed); }
+    bool isHalted() const { return halted_.load(); }
+    uint64_t totalFills() const { return fills_.load(); }
 
-    // ---- Event callbacks (dependency inversion) ----
     void setEventConsumer(std::function<void(const OrderEvent&)> consumer);
     void setFillConsumer(std::function<void(const FillEvent&)> consumer);
-
-    // ---- Accessors ----
-    const std::unordered_map<std::string, std::unique_ptr<OrderBook>>&
-        getBooks() const { return books_; }
+    void setCommandJournal(std::function<void(const nlohmann::json&)> journal);
+    void replay(const nlohmann::json& command);
 
 private:
-    // One OrderBook per symbol
-    std::unordered_map<std::string, std::unique_ptr<OrderBook>> books_;
+    struct Instrument {
+        explicit Instrument(const std::string& symbol) : book(symbol) {}
+        OrderBook book;
+        std::vector<Order> stops;
+    };
 
-    // One mutex per symbol — instruments match independently
-    std::unordered_map<std::string, std::unique_ptr<std::shared_mutex>> locks_;
-
-    // Stop-limit pending orders: symbol → list of pending stop orders
-    std::unordered_map<std::string, std::vector<Order>> stopOrders_;
-
-    // Mutex for map-level operations (adding new symbols)
-    mutable std::mutex mapMutex_;
-
+    // One sequencer keeps reservation, matching, and command order consistent.
+    mutable std::shared_mutex mutex_;
+    std::unordered_map<std::string, Instrument> instruments_;
     RiskEngine& riskEngine_;
-
-    std::function<void(const OrderEvent&)> eventConsumer_ = [](const OrderEvent&){};
-    std::function<void(const FillEvent&)>  fillConsumer_  = [](const FillEvent&){};
-
-    // Global kill switch
     std::atomic<bool> halted_{false};
+    std::atomic<uint64_t> fills_{0};
+    bool recovering_ = false;
+    bool journalFailed_ = false;
 
-    // ---- Internal ----
-    OrderBook& getOrCreateBook(const std::string& symbol);
-    std::shared_mutex& getOrCreateLock(const std::string& symbol);
-    void checkStopTriggers(const std::string& symbol, OrderBook& book);
+    std::function<void(const OrderEvent&)> eventConsumer_ = [](const OrderEvent&) {};
+    std::function<void(const FillEvent&)> fillConsumer_ = [](const FillEvent&) {};
+    std::function<void(const nlohmann::json&)> journal_ = [](const nlohmann::json&) {};
+
+    Submission execute(Instrument& instrument, const Order& order);
+    std::optional<Submission> checkStops(Instrument& instrument, const std::string& symbol,
+                                         const std::string& trackedOrder = "");
     void emit(const OrderEvent& event);
+    void append(const nlohmann::json& command);
 };
 
 } // namespace titanx

@@ -1,127 +1,82 @@
-version: "3.9"
-
-# ============================================================
-# TitanX Infrastructure — Docker Compose
-# ============================================================
-# Services:
-#   matching-engine   — C++17 matching engine + REST gateway (port 8081)
-#   redis             — Hot-path position cache + pub/sub (port 6379)
-#   postgres          — Append-only event store + audit trail (port 5432)
-#   prometheus        — Metrics scraping (port 9090)
-#   grafana           — Dashboards (port 3000, admin/titanx)
-#
-# Start:  docker compose up -d
-# Logs:   docker compose logs -f matching-engine
-# Stop:   docker compose down -v
-
 services:
-
-  # ---- C++ Matching Engine + REST Gateway ----
   matching-engine:
     build:
-      context: ../backend-cpp
-      dockerfile: Dockerfile
-    container_name: titanx-engine
-    ports:
-      - "8081:8081"    # Crow REST API
+      context: ..
+      dockerfile: backend/Dockerfile
+      target: server
+    ports: ["127.0.0.1:8081:8081"]
     environment:
-      TITANX_DB_URL: "host=postgres port=5432 dbname=titanx user=titanx password=titanx_secret"
+      TITANX_DB_URL: "host=postgres dbname=titanx user=titanx connect_timeout=5"
+      PGPASSWORD: "${TITANX_DB_PASSWORD:?Set TITANX_DB_PASSWORD in infra/.env}"
+      TITANX_HTTP_BIND: "0.0.0.0"
       TITANX_REDIS_HOST: redis
-      TITANX_REDIS_PORT: 6379
-      TITANX_HTTP_PORT: 8081
+      TITANX_JWT_SECRET: "${TITANX_JWT_SECRET:-}"
+      TITANX_TRADER_KEY: "${TITANX_TRADER_KEY:-}"
+      TITANX_SECOND_TRADER_KEY: "${TITANX_SECOND_TRADER_KEY:-}"
+      TITANX_OPERATOR_KEY: "${TITANX_OPERATOR_KEY:-}"
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    restart: unless-stopped
-    networks:
-      - titanx-net
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
 
-  # ---- Redis ----
+  dashboard:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+      target: dashboard
+    ports: ["127.0.0.1:4173:4173"]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: titanx
+      POSTGRES_DB: titanx
+      POSTGRES_PASSWORD: "${TITANX_DB_PASSWORD:?Set TITANX_DB_PASSWORD in infra/.env}"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "titanx", "-d", "titanx"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   redis:
     image: redis:7.2-alpine
-    container_name: titanx-redis
-    ports:
-      - "6379:6379"
-    command: >
-      redis-server
-      --appendonly yes
-      --appendfsync everysec
-      --maxmemory 256mb
-      --maxmemory-policy allkeys-lru
-    volumes:
-      - redis-data:/data
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 5
-    networks:
-      - titanx-net
 
-  # ---- PostgreSQL ----
-  postgres:
-    image: postgres:16-alpine
-    container_name: titanx-postgres
-    ports:
-      - "5432:5432"
-    environment:
-      POSTGRES_DB: titanx
-      POSTGRES_USER: titanx
-      POSTGRES_PASSWORD: titanx_secret
-    volumes:
-      - postgres-data:/var/lib/postgresql/data
-      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U titanx -d titanx"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-    networks:
-      - titanx-net
-
-  # ---- Prometheus ----
   prometheus:
     image: prom/prometheus:v2.51.0
-    container_name: titanx-prometheus
-    ports:
-      - "9090:9090"
+    profiles: [observability]
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
-    command:
-      - '--config.file=/etc/prometheus/prometheus.yml'
-      - '--storage.tsdb.retention.time=15d'
-      - '--web.enable-lifecycle'
-    networks:
-      - titanx-net
 
-  # ---- Grafana ----
   grafana:
     image: grafana/grafana:10.3.3
-    container_name: titanx-grafana
-    ports:
-      - "3000:3000"
+    profiles: [observability]
+    ports: ["127.0.0.1:3000:3000"]
     environment:
-      GF_SECURITY_ADMIN_USER: admin
-      GF_SECURITY_ADMIN_PASSWORD: titanx
-      GF_PROVISIONING_PATH: /etc/grafana/provisioning
+      GF_SECURITY_ADMIN_PASSWORD: "${TITANX_GRAFANA_PASSWORD:?Set TITANX_GRAFANA_PASSWORD in infra/.env}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
     volumes:
       - grafana-data:/var/lib/grafana
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
-    depends_on:
-      - prometheus
-    networks:
-      - titanx-net
+    depends_on: [prometheus]
 
 volumes:
-  redis-data:
   postgres-data:
   prometheus-data:
   grafana-data:
-
-networks:
-  titanx-net:
-    driver: bridge

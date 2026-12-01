@@ -13,6 +13,7 @@
 #include <mutex>
 #include <iostream>
 #include <iomanip>
+#include <array>
 
 /**
  * ============================================================
@@ -32,10 +33,12 @@ using namespace titanx;
 static constexpr int      NUM_ORDERS       = 100'000;
 static constexpr int      NUM_THREADS      = 4;
 static constexpr int      ORDERS_PER_THREAD = NUM_ORDERS / NUM_THREADS;
-static constexpr int64_t  BASE_PRICE       = price_to_fixed(150.0);   // $150.00
-static constexpr int64_t  TICK_SIZE        = price_to_fixed(0.01);    // $0.01
+static constexpr int64_t  BASE_PRICE       = 150 * PRICE_SCALE;
+static constexpr int64_t  TICK_SIZE        = PRICE_SCALE / 100;
+static const std::array<std::string, 4> SYMBOLS{"AAPL", "MSFT", "NVDA", "GOOG"};
 
 static std::atomic<int> totalTrades{0};
+static std::atomic<int> rejectedOrders{0};
 static std::mutex latencyMutex;
 static std::vector<long> allLatencies;
 
@@ -69,19 +72,21 @@ void runSimulation(MatchingEngine& engine, int threadId) {
 
         OrderSide side = sideDist(rng) == 0 ? OrderSide::BUY : OrderSide::SELL;
         int64_t qty = qtyDist(rng);
-        std::string accountId = "MM-" + std::to_string(threadId);
+        const std::string accountId = "SIM-" + std::to_string(threadId) + "-" +
+            to_string(side) + "-" + std::to_string((i / SYMBOLS.size()) % 256);
 
-        Order order = Order::create(accountId, "AAPL", side, type,
+        Order order = Order::create(accountId, SYMBOLS[i % SYMBOLS.size()], side, type,
                                     price, 0, qty);
 
         auto start = std::chrono::steady_clock::now();
-        auto trades = engine.submit(order);
+        auto outcome = engine.submitDetailed(order);
         auto end = std::chrono::steady_clock::now();
 
-        long latencyMicros = std::chrono::duration_cast<std::chrono::microseconds>(
+        long latencyNanos = std::chrono::duration_cast<std::chrono::nanoseconds>(
             end - start).count();
-        localLatencies.push_back(latencyMicros);
-        totalTrades.fetch_add(static_cast<int>(trades.size()),
+        localLatencies.push_back(latencyNanos);
+        if (outcome.status == OrderStatus::REJECTED) ++rejectedOrders;
+        totalTrades.fetch_add(static_cast<int>(outcome.trades.size()),
                               std::memory_order_relaxed);
     }
 
@@ -99,7 +104,7 @@ int main() {
     std::cout << "================================================\n"
               << "  TitanX Load Test Simulation (C++)\n"
               << "  " << NUM_ORDERS << " orders, "
-              << NUM_THREADS << " threads, AAPL\n"
+              << NUM_THREADS << " threads, four symbols\n"
               << "================================================\n\n";
 
     // Build engine (no persistence — pure in-memory test)
@@ -120,7 +125,7 @@ int main() {
     }
 
     auto endTime = std::chrono::steady_clock::now();
-    auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+    auto totalMs = std::chrono::duration<double, std::milli>(
         endTime - startTime).count();
 
     // ---- Compute percentiles ----
@@ -142,11 +147,13 @@ int main() {
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "Simulation complete!\n\n";
     std::cout << "  Total orders:     " << NUM_ORDERS << "\n";
+    std::cout << "  Risk rejections:  " << rejectedOrders.load() << "\n";
+    std::cout << "  Accepted orders:  " << NUM_ORDERS - rejectedOrders.load() << "\n";
     std::cout << "  Total trades:     " << totalTrades.load() << "\n";
     std::cout << "  Elapsed time:     " << totalMs << " ms\n";
-    std::cout << "  Throughput:       " << throughput << " orders/sec\n\n";
+    std::cout << "  Submission rate:  " << throughput << " orders/sec\n\n";
 
-    std::cout << "  Latency Distribution (µs):\n";
+    std::cout << "  Latency Distribution (ns, all submissions):\n";
     std::cout << "    Min:    " << allLatencies.front() << "\n";
     std::cout << "    P50:    " << percentile(0.50) << "\n";
     std::cout << "    P95:    " << percentile(0.95) << "\n";

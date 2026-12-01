@@ -38,6 +38,22 @@ TEST_F(RiskEngineTest, RejectsWhenCircuitBreakerTriggered) {
     EXPECT_EQ(result.reason, "CIRCUIT_BREAKER_HALT");
 }
 
+TEST_F(RiskEngineTest, PriceMovementAutomaticallyHaltsInstrument) {
+    circuitBreaker.recordTrade("AAPL", price_to_fixed(150.0));
+    circuitBreaker.recordTrade("AAPL", price_to_fixed(159.0));
+    EXPECT_TRUE(circuitBreaker.isHalted("AAPL"));
+    EXPECT_FALSE(circuitBreaker.isHalted("MSFT"));
+}
+
+TEST_F(RiskEngineTest, OpenOrdersReservePositionCapacity) {
+    auto first = Order::create("acc1", "AAPL", OrderSide::BUY, OrderType::LIMIT,
+                               price_to_fixed(150.0), 0, 6000);
+    auto second = Order::create("acc1", "AAPL", OrderSide::BUY, OrderType::LIMIT,
+                                price_to_fixed(150.0), 0, 5000);
+    ASSERT_TRUE(riskEngine.checkPreTrade(first).approved);
+    EXPECT_EQ(riskEngine.checkPreTrade(second).reason, "POSITION_LIMIT_EXCEEDED");
+}
+
 // ---- 2. Duplicate order ID ----
 
 TEST_F(RiskEngineTest, RejectsDuplicateOrderId) {

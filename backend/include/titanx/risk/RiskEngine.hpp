@@ -1,6 +1,7 @@
 #pragma once
 
 #include "titanx/model/Order.hpp"
+#include "titanx/model/Trade.hpp"
 #include "titanx/risk/RiskResult.hpp"
 #include "titanx/risk/CircuitBreaker.hpp"
 
@@ -31,16 +32,22 @@ public:
     explicit RiskEngine(CircuitBreaker& circuitBreaker);
 
     // ---- Main entry point ----
-    RiskResult checkPreTrade(const Order& order);
+    RiskResult checkPreTrade(const Order& order, int64_t marketReference = 0);
+    void releaseOrder(const Order& order, int64_t remaining);
+    void applyTrade(const Trade& trade);
+    bool isHalted(const std::string& symbol) const { return circuitBreaker_.isHalted(symbol); }
 
     // ---- Post-trade updates (called by MatchingEngine after fills) ----
     void recordFill(const std::string& accountId, const std::string& symbol,
                     OrderSide side, int64_t quantity);
-    void updateLastTradePrice(const std::string& symbol, int64_t price);
+    void updateLastTradePrice(const std::string& symbol, int64_t price,
+                              SysTimePoint time = SystemClock::now());
 
     // ---- Queries ----
     int64_t getNetPosition(const std::string& accountId,
                            const std::string& symbol) const;
+    using PositionSnapshot = std::unordered_map<std::string, std::unordered_map<std::string, int64_t>>;
+    PositionSnapshot positions() const;
     uint64_t totalChecked()  const { return totalChecked_.load(std::memory_order_relaxed); }
     uint64_t totalRejected() const { return totalRejected_.load(std::memory_order_relaxed); }
 
@@ -55,9 +62,8 @@ private:
     std::unordered_map<std::string,
         std::unordered_map<std::string, int64_t>> positions_;
 
-    // accountId → set of active order IDs on buy/sell side
-    std::unordered_map<std::string, std::unordered_set<std::string>> activeBuyOrders_;
-    std::unordered_map<std::string, std::unordered_set<std::string>> activeSellOrders_;
+    struct Exposure { int64_t buys = 0; int64_t sells = 0; };
+    std::unordered_map<std::string, std::unordered_map<std::string, Exposure>> exposure_;
 
     // Seen order IDs for idempotency
     std::unordered_set<std::string> seenOrderIds_;
@@ -72,7 +78,6 @@ private:
     CircuitBreaker& circuitBreaker_;
     mutable std::mutex mutex_;
 
-    void trackOrder(const Order& order);
     RiskResult reject(const std::string& reason);
 };
 

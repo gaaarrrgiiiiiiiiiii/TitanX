@@ -9,8 +9,7 @@
     "libpq",
     "hiredis",
     "jwt-cpp",
-    "prometheus-cpp",
-    "gtest",
-    "stduuid"
+    "openssl",
+    "gtest"
   ]
 }

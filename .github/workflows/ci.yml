@@ -1,0 +1,106 @@
+name: TitanX CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  scheduler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    services:
+      redis:
+        image: redis:7.2-alpine
+        ports: ['56380:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 3s
+          --health-timeout 2s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: npm ci --prefix frontend
+      - run: npm test --prefix frontend
+        env:
+          TITANX_REDIS_URL: redis://127.0.0.1:56380
+      - run: node scripts/build-vercel.mjs
+
+  cpp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install build and integration dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ ninja-build pkg-config libasio-dev libssl-dev libpq-dev libhiredis-dev postgresql redis-server
+      - name: Build and run core tests
+        run: |
+          cmake -S backend -B backend/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build backend/build --parallel 2
+          ctest --test-dir backend/build --output-on-failure
+          ./backend/build/titanx_replay | python3 -m json.tool > /dev/null
+      - name: Check Compose configuration
+        env:
+          TITANX_DB_PASSWORD: compose-config-check
+          TITANX_GRAFANA_PASSWORD: compose-config-check
+        run: docker compose -f infra/docker-compose.yml --profile observability config --quiet
+      - name: Verify the API and database recovery
+        run: |
+          temp=$(mktemp -d)
+          pg=$(pg_config --bindir)
+          export PGHOST="$temp" PGPORT=55432 PGUSER=titanx PGDATABASE=titanx
+          export TITANX_DB_URL="host=$PGHOST port=$PGPORT user=$PGUSER dbname=$PGDATABASE"
+          export TITANX_REDIS_HOST=127.0.0.1 TITANX_REDIS_PORT=56379
+          export TITANX_JWT_SECRET=$(openssl rand -hex 32)
+          export TITANX_TRADER_KEY=$(openssl rand -hex 32)
+          export TITANX_SECOND_TRADER_KEY=$(openssl rand -hex 32)
+          cleanup() {
+            if [[ -n "${api:-}" ]]; then kill "$api" 2>/dev/null || true; fi
+            redis-cli -p "$TITANX_REDIS_PORT" shutdown nosave >/dev/null 2>&1 || true
+            "$pg/pg_ctl" -D "$temp/data" stop -m fast >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          "$pg/initdb" -D "$temp/data" -U "$PGUSER" --auth-local=trust --auth-host=scram-sha-256 --no-locale
+          "$pg/pg_ctl" -D "$temp/data" -l "$temp/pg.log" -o "-k $PGHOST -p $PGPORT -c listen_addresses=''" -w start
+          createdb
+          psql -v ON_ERROR_STOP=1 -f infra/schema.sql
+          redis-server --bind 127.0.0.1 --port "$TITANX_REDIS_PORT" --save "" --appendonly no --daemonize yes
+          start_api() {
+            ./backend/build/titanx_server > "$temp/api.log" 2>&1 &
+            api=$!
+            for attempt in {1..20}; do
+              if curl -fsS http://127.0.0.1:8081/api/v1/health >/dev/null; then return; fi
+              sleep 1
+            done
+            cat "$temp/api.log"
+            return 1
+          }
+          start_api
+          python3 scripts/smoke_backend.py exercise "$temp/book.json"
+          kill "$api"
+          wait "$api" || true
+          start_api
+          python3 scripts/smoke_backend.py verify "$temp/book.json"
+
+  java-reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Test the Java reference engine
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          mvn -B -ntp -f matching-engine/pom.xml test

@@ -36,7 +36,7 @@ public class RiskEngine {
 
     // ---- Configuration (would be in a config service in production) ----
     private static final long MAX_POSITION_SHARES     = 10_000L;
-    private static final BigDecimal MAX_NOTIONAL_USD  = new BigDecimal("5_000_000");
+    private static final BigDecimal MAX_NOTIONAL_USD  = BigDecimal.valueOf(5_000_000);
     private static final BigDecimal FAT_FINGER_FACTOR = new BigDecimal("0.10"); // 10% deviation
 
     // ---- State ----
@@ -123,7 +123,7 @@ public class RiskEngine {
 
         // All checks passed
         trackOrder(order);
-        return RiskResult.approved();
+        return RiskResult.approve();
     }
 
     // ---------------------------------------------------------------

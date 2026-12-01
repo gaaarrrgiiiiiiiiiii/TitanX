@@ -1,0 +1,7 @@
+.git
+**/build
+**/target
+**/node_modules
+.env
+infra/.env
+frontend/replay.json

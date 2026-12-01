@@ -2,13 +2,36 @@
 #include <sstream>
 
 namespace titanx {
+namespace {
+unsigned long long stableHash(const std::string& first, const std::string& second) {
+    unsigned long long hash = 14695981039346656037ULL;
+    for (const auto& value : {first, second}) {
+        for (unsigned char byte : value) {
+            hash ^= byte;
+            hash *= 1099511628211ULL;
+        }
+    }
+    return hash;
+}
+
+std::string stableTradeId(const Order& aggressor, const Order& passive) {
+    const auto a = stableHash(aggressor.orderId, passive.orderId);
+    const auto b = stableHash(passive.orderId, aggressor.orderId);
+    char value[37];
+    std::snprintf(value, sizeof(value), "%08x-%04x-%04x-%04x-%012llx",
+        static_cast<unsigned>(a >> 32), static_cast<unsigned>((a >> 16) & 0xffff),
+        static_cast<unsigned>(0x8000 | (a & 0xfff)),
+        static_cast<unsigned>(0x8000 | ((b >> 48) & 0x3fff)), b & 0xffffffffffffULL);
+    return value;
+}
+} // namespace
 
 Trade Trade::create(const Order& aggressor,
                     const Order& passive,
                     int64_t fillPrice,
                     int64_t fillQty) {
     return Trade{
-        generate_uuid(),
+        stableTradeId(aggressor, passive),
         aggressor.symbol,
         aggressor.orderId,
         aggressor.accountId,
@@ -17,7 +40,7 @@ Trade Trade::create(const Order& aggressor,
         fillPrice,
         fillQty,
         aggressor.side,
-        SystemClock::now()
+        aggressor.createdAt
     };
 }
 

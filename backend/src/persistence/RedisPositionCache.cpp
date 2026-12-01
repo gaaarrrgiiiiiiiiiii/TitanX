@@ -18,6 +18,7 @@ RedisPositionCache::RedisPositionCache(const std::string& host, int port)
         // Don't throw — allow graceful degradation
         return;
     }
+    redisSetTimeout(ctx_, timeout);
     spdlog::info("RedisPositionCache connected to {}:{}", host, port);
 }
 
@@ -30,6 +31,7 @@ RedisPositionCache::~RedisPositionCache() {
 void RedisPositionCache::updatePosition(const std::string& accountId,
                                         const std::string& symbol,
                                         int64_t delta) {
+    std::lock_guard lock(mutex_);
     if (!ctx_) return;
     std::string key = positionKey(accountId, symbol);
     redisReply* reply = static_cast<redisReply*>(
@@ -37,8 +39,18 @@ void RedisPositionCache::updatePosition(const std::string& accountId,
     if (reply) freeReplyObject(reply);
 }
 
+void RedisPositionCache::setPosition(const std::string& accountId, const std::string& symbol,
+                                     int64_t quantity) {
+    std::lock_guard lock(mutex_);
+    if (!ctx_) return;
+    auto key = positionKey(accountId, symbol);
+    auto* result = redisCommand(ctx_, "SET %s %lld", key.c_str(), static_cast<long long>(quantity));
+    if (result) freeReplyObject(result);
+}
+
 int64_t RedisPositionCache::getPosition(const std::string& accountId,
                                         const std::string& symbol) {
+    std::lock_guard lock(mutex_);
     if (!ctx_) return 0;
     std::string key = positionKey(accountId, symbol);
     redisReply* reply = static_cast<redisReply*>(
@@ -58,6 +70,7 @@ int64_t RedisPositionCache::getPosition(const std::string& accountId,
 
 void RedisPositionCache::setOrderStatus(const std::string& orderId,
                                         const std::string& status) {
+    std::lock_guard lock(mutex_);
     if (!ctx_) return;
     std::string key = orderKey(orderId);
     redisReply* reply = static_cast<redisReply*>(
@@ -66,6 +79,7 @@ void RedisPositionCache::setOrderStatus(const std::string& orderId,
 }
 
 std::string RedisPositionCache::getOrderStatus(const std::string& orderId) {
+    std::lock_guard lock(mutex_);
     if (!ctx_) return "";
     std::string key = orderKey(orderId);
     redisReply* reply = static_cast<redisReply*>(
@@ -85,6 +99,7 @@ std::string RedisPositionCache::getOrderStatus(const std::string& orderId) {
 
 void RedisPositionCache::publishFill(const std::string& symbol,
                                      const std::string& tradeJson) {
+    std::lock_guard lock(mutex_);
     if (!ctx_) return;
     std::string channel = "fills:" + symbol;
     redisReply* reply = static_cast<redisReply*>(
@@ -97,6 +112,7 @@ void RedisPositionCache::publishFill(const std::string& symbol,
 }
 
 void RedisPositionCache::close() {
+    std::lock_guard lock(mutex_);
     if (ctx_) {
         redisFree(ctx_);
         ctx_ = nullptr;

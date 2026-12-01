@@ -50,6 +50,37 @@ TEST_F(MatchingEngineTest, SubmitAndMatchOrders) {
     EXPECT_EQ(buyTrades[0].price, price_to_fixed(150.0));
 }
 
+TEST_F(MatchingEngineTest, PositionsAndBookRecoverFromCommandJournal) {
+    std::vector<nlohmann::json> commands;
+    engine.setCommandJournal([&](const auto& command) { commands.push_back(command); });
+    auto ask = Order::create("maker", "AAPL", OrderSide::SELL, OrderType::LIMIT,
+                             price_to_fixed(150.0), 0, 50);
+    auto buy = Order::create("taker", "AAPL", OrderSide::BUY, OrderType::MARKET, 0, 0, 25);
+    ASSERT_EQ(engine.submitDetailed(ask).status, OrderStatus::PENDING);
+    ASSERT_EQ(engine.submitDetailed(buy).status, OrderStatus::FILLED);
+    EXPECT_EQ(riskEngine.getNetPosition("maker", "AAPL"), -25);
+    EXPECT_EQ(riskEngine.getNetPosition("taker", "AAPL"), 25);
+    ASSERT_EQ(commands.size(), 2);
+    CircuitBreaker recoveredBreaker;
+    RiskEngine recoveredRisk(recoveredBreaker);
+    MatchingEngine recovered(recoveredRisk);
+    for (const auto& command : commands) recovered.replay(command);
+    EXPECT_EQ(recovered.getSnapshot("AAPL", 10)->to_json(), engine.getSnapshot("AAPL", 10)->to_json());
+    EXPECT_EQ(recoveredRisk.getNetPosition("maker", "AAPL"), -25);
+    EXPECT_EQ(recoveredRisk.getNetPosition("taker", "AAPL"), 25);
+    EXPECT_FALSE(recovered.cancel("AAPL", ask.orderId, "taker"));
+    EXPECT_TRUE(recovered.cancel("AAPL", ask.orderId, "maker"));
+}
+
+TEST_F(MatchingEngineTest, JournalFailureLeavesBookUnchangedAndHalts) {
+    engine.setCommandJournal([](const auto&) { throw std::runtime_error("offline"); });
+    const auto bid = Order::create("maker", "AAPL", OrderSide::BUY, OrderType::LIMIT,
+                                   price_to_fixed(150.0), 0, 50);
+    EXPECT_THROW(engine.submitDetailed(bid), std::runtime_error);
+    EXPECT_TRUE(engine.isHalted());
+    EXPECT_FALSE(engine.getSnapshot("AAPL", 10).has_value());
+}
+
 // ---- Cancellation ----
 
 TEST_F(MatchingEngineTest, CancelRestingOrder) {

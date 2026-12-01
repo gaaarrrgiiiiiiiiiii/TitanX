@@ -66,7 +66,7 @@ struct OrderBookSnapshot {
         j["asks"] = nlohmann::json::array();
         for (auto& lvl : asks) j["asks"].push_back(lvl.to_json());
         j["lastTradePrice"] = lastTradePrice
-            ? price_to_string(*lastTradePrice) : nullptr;
+            ? nlohmann::json(price_to_string(*lastTradePrice)) : nlohmann::json(nullptr);
         return j;
     }
 };
@@ -81,6 +81,8 @@ public:
     // ---- Book operations ----
     void insertIntoBook(const Order& order);
     bool removeFromBook(const std::string& orderId);
+    const Order* findOrder(const std::string& orderId) const;
+    int64_t marketRiskPrice(const Order& order) const;
 
     // ---- Queries ----
     std::optional<int64_t> bestBid() const;

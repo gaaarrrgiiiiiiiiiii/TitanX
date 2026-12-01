@@ -1,181 +1,137 @@
 #include "titanx/engine/MatchingEngine.hpp"
-#include <spdlog/spdlog.h>
 #include <algorithm>
+#include <spdlog/spdlog.h>
 
 namespace titanx {
 
-MatchingEngine::MatchingEngine(RiskEngine& riskEngine)
-    : riskEngine_(riskEngine) {}
-
-// ---------------------------------------------------------------
-//  INTERNAL: Get or create book / lock for a symbol
-// ---------------------------------------------------------------
-
-OrderBook& MatchingEngine::getOrCreateBook(const std::string& symbol) {
-    std::lock_guard<std::mutex> guard(mapMutex_);
-    auto it = books_.find(symbol);
-    if (it == books_.end()) {
-        auto [inserted, _] = books_.emplace(symbol, std::make_unique<OrderBook>(symbol));
-        return *inserted->second;
-    }
-    return *it->second;
-}
-
-std::shared_mutex& MatchingEngine::getOrCreateLock(const std::string& symbol) {
-    std::lock_guard<std::mutex> guard(mapMutex_);
-    auto it = locks_.find(symbol);
-    if (it == locks_.end()) {
-        auto [inserted, _] = locks_.emplace(symbol, std::make_unique<std::shared_mutex>());
-        return *inserted->second;
-    }
-    return *it->second;
-}
-
-// ---------------------------------------------------------------
-//  ORDER SUBMISSION (main entry point)
-// ---------------------------------------------------------------
+MatchingEngine::MatchingEngine(RiskEngine& riskEngine) : riskEngine_(riskEngine) {}
 
 std::vector<Trade> MatchingEngine::submit(const Order& order) {
-    // 1. Global halt check
-    if (halted_.load(std::memory_order_relaxed)) {
-        spdlog::warn("Engine halted — rejecting order {}", order.orderId);
+    return submitDetailed(order).trades;
+}
+
+Submission MatchingEngine::submitDetailed(const Order& order) {
+    std::unique_lock lock(mutex_);
+    if (isHalted()) {
         emit(OrderEvent::rejected(order, "ENGINE_HALTED"));
-        return {};
+        return {OrderStatus::REJECTED, "ENGINE_HALTED", {}};
     }
-
-    // 2. Pre-trade risk checks
-    RiskResult riskResult = riskEngine_.checkPreTrade(order);
-    if (!riskResult.approved) {
-        spdlog::info("Order {} rejected by risk: {}", order.orderId, riskResult.reason);
-        emit(OrderEvent::rejected(order, riskResult.reason));
-        return {};
+    auto existing = instruments_.find(order.symbol);
+    const auto marketPrice = order.isMarket() && existing != instruments_.end()
+        ? existing->second.book.marketRiskPrice(order) : 0;
+    const auto result = riskEngine_.checkPreTrade(order, marketPrice);
+    if (!result.approved) {
+        emit(OrderEvent::rejected(order, result.reason));
+        return {OrderStatus::REJECTED, result.reason, {}};
     }
-
-    OrderBook& book = getOrCreateBook(order.symbol);
-    std::shared_mutex& lock = getOrCreateLock(order.symbol);
-
+    try {
+        append({{"kind", "submit"}, {"order", order.to_json()}});
+    } catch (...) {
+        riskEngine_.releaseOrder(order, order.quantity);
+        throw;
+    }
+    auto& instrument = instruments_.try_emplace(order.symbol, order.symbol).first->second;
     emit(OrderEvent::received(order));
-    auto startTime = std::chrono::steady_clock::now();
-
-    // 3. Acquire per-symbol EXCLUSIVE lock and match
-    std::vector<Trade> trades;
-    {
-        std::unique_lock<std::shared_mutex> writeLock(lock);
-        trades = book.match(order);
-    }
-
-    auto endTime = std::chrono::steady_clock::now();
-    long latencyMicros = std::chrono::duration_cast<std::chrono::microseconds>(
-        endTime - startTime).count();
-
-    spdlog::info("Matched order {} in {}µs, {} trades generated",
-                 order.orderId, latencyMicros, trades.size());
-
-    // 4. Emit fill events
-    for (const auto& trade : trades) {
-        FillEvent fill{trade, latencyMicros};
-        fillConsumer_(fill);
-        emit(OrderEvent::filled(order, trade));
-    }
-
-    // 5. Check stop-limit triggers after each trade
-    if (!trades.empty()) {
-        std::unique_lock<std::shared_mutex> writeLock(lock);
-        checkStopTriggers(order.symbol, book);
-    }
-
-    // 6. Emit resting confirmation if limit order didn't match
-    if (order.type == OrderType::LIMIT && trades.empty()) {
+    if (order.type == OrderType::STOP_LIMIT) {
+        instrument.stops.push_back(order);
         emit(OrderEvent::resting(order));
+        if (auto activated = checkStops(instrument, order.symbol, order.orderId)) return std::move(*activated);
+        return {OrderStatus::PENDING, "STOP_ACCEPTED", {}};
+    }
+    auto submission = execute(instrument, order);
+    if (!submission.trades.empty()) checkStops(instrument, order.symbol);
+    return submission;
+}
+
+Submission MatchingEngine::execute(Instrument& instrument, const Order& order) {
+    const auto start = SteadyClock::now();
+    auto trades = instrument.book.match(order);
+    const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(
+        SteadyClock::now() - start).count();
+    int64_t filled = 0;
+    fills_ += trades.size();
+    for (const auto& trade : trades) {
+        filled += trade.quantity;
+        riskEngine_.applyTrade(trade);
+        riskEngine_.updateLastTradePrice(trade.symbol, trade.price, order.createdAt);
+        try { fillConsumer_({trade, static_cast<long>(micros)}); }
+        catch (const std::exception& error) {
+            if (recovering_) throw;
+            spdlog::error("Fill projection: {}", error.what());
+        }
+        const auto snapshot = order.withRemainingQuantity(order.quantity - filled);
+        emit(filled == order.quantity ? OrderEvent::filled(snapshot, trade)
+                                      : OrderEvent::partiallyFilled(snapshot, trade));
     }
 
-    return trades;
-}
-
-// ---------------------------------------------------------------
-//  ORDER CANCELLATION
-// ---------------------------------------------------------------
-
-bool MatchingEngine::cancel(const std::string& symbol, const std::string& orderId) {
-    auto bookIt = books_.find(symbol);
-    if (bookIt == books_.end()) return false;
-
-    auto lockIt = locks_.find(symbol);
-    if (lockIt == locks_.end()) return false;
-
-    std::unique_lock<std::shared_mutex> writeLock(*lockIt->second);
-    bool removed = bookIt->second->removeFromBook(orderId);
-    if (removed) {
-        spdlog::info("Cancelled order {} on {}", orderId, symbol);
+    const auto* resting = instrument.book.findOrder(order.orderId);
+    riskEngine_.releaseOrder(order, order.quantity - (resting ? resting->remainingQuantity : 0));
+    if (resting) {
+        emit(OrderEvent::resting(*resting));
+        return {resting->status, "", std::move(trades)};
     }
-    return removed;
+    if (filled == order.quantity) return {OrderStatus::FILLED, "", std::move(trades)};
+    const auto remainder = order.withRemainingQuantity(order.quantity - filled);
+    emit(OrderEvent::cancelled(remainder.withStatus(OrderStatus::CANCELLED)));
+    return {filled ? OrderStatus::PARTIALLY_FILLED : OrderStatus::CANCELLED,
+            "REMAINDER_CANCELLED", std::move(trades)};
 }
 
-// ---------------------------------------------------------------
-//  READ QUERIES (uses SHARED lock — concurrent reads OK)
-// ---------------------------------------------------------------
-
-std::optional<OrderBookSnapshot> MatchingEngine::getSnapshot(
-        const std::string& symbol, int depth) {
-    auto bookIt = books_.find(symbol);
-    if (bookIt == books_.end()) return std::nullopt;
-
-    auto lockIt = locks_.find(symbol);
-    if (lockIt == locks_.end()) return std::nullopt;
-
-    std::shared_lock<std::shared_mutex> readLock(*lockIt->second);
-    return bookIt->second->snapshot(depth);
+bool MatchingEngine::cancel(const std::string& symbol, const std::string& orderId,
+                            const std::string& accountId) {
+    std::unique_lock lock(mutex_);
+    auto instrument = instruments_.find(symbol);
+    if (instrument == instruments_.end()) return false;
+    auto& book = instrument->second.book;
+    auto& stops = instrument->second.stops;
+    auto stop = std::find_if(stops.begin(), stops.end(),
+                             [&](const Order& order) { return order.orderId == orderId; });
+    const auto* current = stop == stops.end() ? book.findOrder(orderId) : &*stop;
+    if (!current || (!accountId.empty() && current->accountId != accountId)) return false;
+    const auto order = *current;
+    append({{"kind", "cancel"}, {"symbol", symbol}, {"orderId", orderId}});
+    if (stop == stops.end()) book.removeFromBook(orderId);
+    else stops.erase(stop);
+    riskEngine_.releaseOrder(order, order.remainingQuantity);
+    emit(OrderEvent::cancelled(order.withStatus(OrderStatus::CANCELLED)));
+    return true;
 }
 
-// ---------------------------------------------------------------
-//  STOP-LIMIT TRIGGER PROCESSING
-// ---------------------------------------------------------------
+std::optional<OrderBookSnapshot> MatchingEngine::getSnapshot(const std::string& symbol, int depth) {
+    std::shared_lock lock(mutex_);
+    auto instrument = instruments_.find(symbol);
+    if (instrument == instruments_.end()) return std::nullopt;
+    return instrument->second.book.snapshot(depth);
+}
 
-void MatchingEngine::checkStopTriggers(const std::string& symbol, OrderBook& book) {
-    auto it = stopOrders_.find(symbol);
-    if (it == stopOrders_.end()) return;
-
-    auto lastPrice = book.lastTradePriceValue();
-    if (!lastPrice) return;
-
-    auto& pending = it->second;
-    std::vector<Order> toActivate;
-
-    pending.erase(
-        std::remove_if(pending.begin(), pending.end(),
-            [&](const Order& stop) {
-                bool triggered = stop.isBuy()
-                    ? *lastPrice >= stop.stopPrice
-                    : *lastPrice <= stop.stopPrice;
-                if (triggered) toActivate.push_back(stop);
-                return triggered;
-            }),
-        pending.end());
-
-    // Re-submit triggered stops as LIMIT orders (recursive — acquires lock again)
-    for (const auto& stop : toActivate) {
-        Order limitOrder = Order::create(
-            stop.accountId, stop.symbol, stop.side,
-            OrderType::LIMIT, stop.price, 0, stop.remainingQuantity);
-        spdlog::info("Stop order {} triggered at {}, submitting as LIMIT",
-                     stop.orderId, price_to_string(*lastPrice));
-        // Note: this is called while holding the write lock, so we match directly
-        book.match(limitOrder);
+std::optional<Submission> MatchingEngine::checkStops(Instrument& instrument, const std::string& symbol,
+                                                     const std::string& trackedOrder) {
+    std::optional<Submission> tracked;
+    while (!riskEngine_.isHalted(symbol)) {
+        const auto price = instrument.book.lastTradePriceValue();
+        if (!price) break;
+        auto triggered = std::find_if(instrument.stops.begin(), instrument.stops.end(),
+            [&](const Order& stop) { return stop.isBuy() ? *price >= stop.stopPrice : *price <= stop.stopPrice; });
+        if (triggered == instrument.stops.end()) break;
+        auto order = *triggered;
+        instrument.stops.erase(triggered);
+        order.type = OrderType::LIMIT;
+        auto outcome = execute(instrument, order);
+        if (order.orderId == trackedOrder) tracked = std::move(outcome);
     }
+    return tracked;
 }
-
-// ---------------------------------------------------------------
-//  CONTROL
-// ---------------------------------------------------------------
 
 void MatchingEngine::halt() {
-    halted_.store(true, std::memory_order_relaxed);
-    spdlog::warn("ENGINE HALTED — global kill switch activated");
+    std::unique_lock lock(mutex_);
+    halted_.store(true);
+    append({{"kind", "halt"}});
 }
 
 void MatchingEngine::resume() {
-    halted_.store(false, std::memory_order_relaxed);
-    spdlog::info("Engine resumed");
+    std::unique_lock lock(mutex_);
+    append({{"kind", "resume"}});
+    halted_.store(false);
 }
 
 void MatchingEngine::setEventConsumer(std::function<void(const OrderEvent&)> consumer) {
@@ -186,12 +142,52 @@ void MatchingEngine::setFillConsumer(std::function<void(const FillEvent&)> consu
     fillConsumer_ = std::move(consumer);
 }
 
-void MatchingEngine::emit(const OrderEvent& event) {
-    try {
-        eventConsumer_(event);
-    } catch (const std::exception& e) {
-        spdlog::error("Event consumer error: {}", e.what());
+void MatchingEngine::setCommandJournal(std::function<void(const nlohmann::json&)> journal) {
+    journal_ = std::move(journal);
+}
+
+void MatchingEngine::append(const nlohmann::json& command) {
+    if (recovering_) return;
+    if (journalFailed_) throw std::runtime_error("Command journal requires restart");
+    try { journal_(command); }
+    catch (...) {
+        journalFailed_ = true;
+        halted_.store(true);
+        throw;
     }
+}
+
+void MatchingEngine::replay(const nlohmann::json& command) {
+    recovering_ = true;
+    try {
+        const auto kind = command.at("kind").get<std::string>();
+        if (kind == "submit") {
+            const auto& data = command.at("order");
+            auto order = Order::create(data.at("accountId"), data.at("symbol"),
+                order_side_from_string(data.at("side")), order_type_from_string(data.at("type")),
+                price_to_fixed(data.at("price").get<std::string>()),
+                price_to_fixed(data.at("stopPrice").get<std::string>()), data.at("quantity"));
+            order.orderId = data.at("orderId");
+            order.createdAt = SysTimePoint(std::chrono::milliseconds(data.at("createdAt").get<int64_t>()));
+            if (submitDetailed(order).status == OrderStatus::REJECTED)
+                throw std::runtime_error("Persisted order rejected during replay");
+        } else if (kind == "cancel") {
+            if (!cancel(command.at("symbol"), command.at("orderId")))
+                throw std::runtime_error("Persisted cancellation rejected during replay");
+        } else if (kind == "halt") halt();
+        else if (kind == "resume") resume();
+        else throw std::runtime_error("Unknown journal command");
+    } catch (...) {
+        recovering_ = false;
+        throw;
+    }
+    recovering_ = false;
+}
+
+void MatchingEngine::emit(const OrderEvent& event) {
+    if (recovering_) return;
+    try { eventConsumer_(event); }
+    catch (const std::exception& error) { spdlog::error("Order event projection: {}", error.what()); }
 }
 
 } // namespace titanx
