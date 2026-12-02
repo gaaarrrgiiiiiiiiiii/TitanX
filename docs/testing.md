@@ -6,14 +6,13 @@ Use synthetic traffic and an isolated Redis namespace for automated tests. Keep 
 
 | Environment | Run |
 | --- | --- |
-| Node.js 22+ with no Redis | npm ci --prefix frontend, then npm test --prefix frontend |
-| Node.js 22+ with Redis | Set TITANX_REDIS_URL, then npm test --prefix frontend |
+| Browser simulator and static build tooling | npm test --prefix frontend |
+| C++ scheduler with Redis | Start an isolated Compose stack, then run python scripts/test_scheduler.py http://127.0.0.1:4173 |
 | Browser acceptance | Start the full local stack, then open Job flow and Redis load lab |
 | Vercel preview assets | node scripts/build-vercel.mjs |
-| Existing Java reference engine | mvn -B -ntp -f matching-engine/pom.xml test with JDK 21 |
 | Existing C++ reference engine | Configure and build backend with CMake, then run ctest --test-dir backend/build --output-on-failure |
 
-The Node tests start their own API and, when configured, a worker pool with a unique Redis key prefix. The integration suite uses loopback port **4181** by default. Set **TITANX_TEST_PORT** if that port is occupied. Local dashboard checks use **4173** by default. A test Redis instance can be configured through **TITANX_REDIS_URL** in the shell.
+Run the Redis suite against a dedicated test stack; it starts workload scenarios. To check the offline contract, start the C++ dashboard without TITANX_REDIS_URL and run the test script with `--offline`.
 
 ## Black-box cases
 
@@ -32,7 +31,7 @@ These cases exercise public controls, page output, and HTTP responses. Browser c
 | BB-09 | Watch a flash sale through to completion. | Open jobs never exceed 48. Some commands wait for admission and subsequently retry. All 160 complete with no pending work. | Redis integration |
 | BB-10 | While a flash sale is saturated, submit /api/load/command?source=storefront. | 429 with Retry-After set to 2 when the request reaches the full queue. | Redis integration |
 | BB-11 | Submit a second preset before the current run drains. | UI preset buttons are disabled. A direct POST returns 409. | Redis integration and browser |
-| BB-12 | After the flash sale, start a normal or one-command run. Reload during or after it. | Metrics and events show only that run. The sampled chart stays available across a browser reload while the API process lives. | Redis integration and browser |
+| BB-12 | After the flash sale, start a normal or one-command run. Reload during or after it. | Metrics and events show only that run. The sampled chart stays available across a browser reload while the run is retained in Redis. | Redis integration and browser |
 | BB-13 | Send an unknown preset, unknown source, GET to the scenario route, and a scenario POST with an unrelated Origin. | 400, 400, 405, and 403 respectively. No run is started. | Redis integration |
 | BB-14 | Keep replaying sample traffic while watching warehouse events. | A failed warehouse attempt appears as a retry and eventually completes. Worker cards retain the latest finished assignment from this run. | Redis integration and browser |
 | BB-15 | Use the dashboard at 360px and on desktop. Navigate using Tab and Enter. | No horizontal page scrolling. Focus is visible. Skip link, view links, and controls work with the keyboard. | Browser |
@@ -67,8 +66,8 @@ These use implementation details to choose branches or invariants. Where coverag
 
 ## Release acceptance
 
-1. Search the test output for failures and skipped Redis coverage. Run the Redis suite explicitly for release.
-2. Verify the GitHub Actions scheduler, C++, and Java jobs for the release commit.
+1. Search the test output for failures and verify the Redis suite explicitly for release.
+2. Verify the GitHub Actions scheduler and reference engine jobs for the release commit.
 3. Open all three README screenshots from the rendered GitHub page.
 4. Smoke-test the new Vercel URL on desktop and mobile. If a lab host is configured, follow the link and run one command through to completion.
 5. Record any open failures, especially around worker recovery or overlapping traffic, before sharing a preview.

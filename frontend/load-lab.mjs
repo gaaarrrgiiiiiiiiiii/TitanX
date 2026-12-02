@@ -193,6 +193,18 @@ async function refresh() {
   } catch (error) {
     $('phase-title').textContent = 'Redis unavailable';
     $('phase-message').textContent = error.message;
+    for (const id of ['capacity', 'active', 'completed', 'pending']) $(id).textContent = '—';
+    for (const id of ['queue-detail', 'latency-detail', 'deferred-detail']) $(id).textContent = '';
+    $('dispatch-count').textContent = 'Queue status unavailable.';
+    $('dispatch-jobs').replaceChildren();
+    for (const refs of workerCards.values()) {
+      refs.card.dataset.status = 'offline';
+      refs.status.textContent = 'Unavailable';
+      refs.current.textContent = 'Assignment unavailable';
+      refs.jobId = null;
+    }
+    $('pressure-summary').textContent = 'Queue chart paused until Redis reconnects.';
+    canvas.setAttribute('aria-label', 'Last observed queue pressure. Live data unavailable.');
     runButtons.forEach(button => { button.disabled = true; });
   }
 }

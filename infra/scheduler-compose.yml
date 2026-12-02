@@ -12,11 +12,11 @@ x-scheduler: &scheduler
 services:
   dashboard:
     <<: *scheduler
-    ports: ["127.0.0.1:4173:4173"]
+    ports: ["127.0.0.1:${TITANX_DASHBOARD_PORT:-4173}:4173"]
 
   worker:
     <<: *scheduler
-    command: ["node", "frontend/load-worker.mjs"]
+    command: ["worker"]
 
   redis:
     image: redis:7.2-alpine

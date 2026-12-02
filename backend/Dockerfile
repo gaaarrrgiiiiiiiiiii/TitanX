@@ -16,12 +16,24 @@ USER 65532:65532
 EXPOSE 8081
 ENTRYPOINT ["/usr/local/bin/titanx_server"]
 
-FROM node:22-bookworm-slim AS dashboard
+FROM ubuntu:24.04 AS scheduler-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates cmake g++ ninja-build libasio-dev libhiredis-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /titanx
+COPY backend/ backend/
+RUN cmake -S backend -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DTITANX_BUILD_SERVER=OFF -DBUILD_TESTING=OFF \
+    && cmake --build build --target titanx_scheduler --parallel 2
+
+FROM ubuntu:24.04 AS dashboard
+RUN apt-get update && apt-get install -y --no-install-recommends libhiredis1.1.0 \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY frontend/package*.json frontend/
-RUN npm ci --prefix frontend --omit=dev
+COPY --from=scheduler-builder /titanx/build/titanx_scheduler /usr/local/bin/titanx_scheduler
+COPY backend/src/scheduler/queue.lua backend/src/scheduler/queue.lua
 COPY frontend/ frontend/
 ENV TITANX_DASHBOARD_HOST=0.0.0.0
-USER node
+USER 65532:65532
 EXPOSE 4173
-CMD ["node", "frontend/server.mjs"]
+ENTRYPOINT ["titanx_scheduler"]

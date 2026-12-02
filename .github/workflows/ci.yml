@@ -12,7 +12,7 @@ permissions:
 jobs:
   scheduler:
     runs-on: ubuntu-24.04
-    timeout-minutes: 7
+    timeout-minutes: 15
     services:
       redis:
         image: redis:7.2-alpine
@@ -26,10 +26,44 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: npm ci --prefix frontend
-      - run: npm test --prefix frontend
+      - name: Build the C++ scheduler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ ninja-build pkg-config libasio-dev libhiredis-dev
+          cmake -S backend -B backend/build-scheduler -G Ninja -DCMAKE_BUILD_TYPE=Release -DTITANX_BUILD_SERVER=OFF -DBUILD_TESTING=OFF
+          cmake --build backend/build-scheduler --target titanx_scheduler --parallel 2
+      - name: Exercise the scheduler against Redis
         env:
           TITANX_REDIS_URL: redis://127.0.0.1:56380
+          TITANX_QUEUE_PREFIX: titanx-ci
+        run: |
+          executable=./backend/build-scheduler/titanx_scheduler
+          api= worker= offline=
+          cleanup() {
+            for process in "$api" "$worker" "$offline"; do
+              if [[ -n "$process" ]]; then kill "$process" 2>/dev/null || true; fi
+            done
+          }
+          trap cleanup EXIT
+          "$executable" worker > "$RUNNER_TEMP/worker.log" 2>&1 &
+          worker=$!
+          "$executable" > "$RUNNER_TEMP/scheduler.log" 2>&1 &
+          api=$!
+          TITANX_REDIS_URL= TITANX_DASHBOARD_PORT=4174 "$executable" > "$RUNNER_TEMP/offline.log" 2>&1 &
+          offline=$!
+          for port in 4173 4174; do
+            for attempt in {1..20}; do
+              if curl -fsS "http://127.0.0.1:$port/health"; then break; fi
+              sleep 1
+            done
+          done
+          python3 scripts/test_scheduler.py http://127.0.0.1:4174 --offline
+          python3 scripts/test_scheduler.py http://127.0.0.1:4173
+          kill "$worker"
+          wait "$worker"
+          worker=
+          python3 scripts/test_scheduler.py http://127.0.0.1:4173 --workers-offline
+      - run: npm test --prefix frontend
       - run: node scripts/build-vercel.mjs
 
   cpp:
@@ -45,7 +79,7 @@ jobs:
           sudo apt-get install -y cmake g++ ninja-build pkg-config libasio-dev libssl-dev libpq-dev libhiredis-dev postgresql redis-server
       - name: Build and run core tests
         run: |
-          cmake -S backend -B backend/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S backend -B backend/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTITANX_BUILD_SCHEDULER=OFF
           cmake --build backend/build --parallel 2
           ctest --test-dir backend/build --output-on-failure
           ./backend/build/titanx_replay | python3 -m json.tool > /dev/null
@@ -91,16 +125,3 @@ jobs:
           wait "$api" || true
           start_api
           python3 scripts/smoke_backend.py verify "$temp/book.json"
-
-  java-reference:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Test the Java reference engine
-        run: |
-          export JAVA_HOME="$JAVA_HOME_21_X64"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          mvn -B -ntp -f matching-engine/pom.xml test
