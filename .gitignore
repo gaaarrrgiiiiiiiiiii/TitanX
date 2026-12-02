@@ -49,12 +49,6 @@ logs/
 # ---- Docker volumes ----
 data/
 
-# ---- Environment / Secrets ----
-.env
-*.env.local
-*.env.production
-secrets/
-
 # ---- OS ----
 .DS_Store
 ehthumbs.db
@@ -72,6 +66,18 @@ dist/
 *.rar
 out/
 frontend/replay.json
-infra/.env
-.env
+
+# Local hosting metadata, credentials, and keys
+.netlify/
 .vercel/
+.env
+.env.*
+*.env
+*.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+*.ppk
+*.p12
+*.pfx

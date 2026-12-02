@@ -1,0 +1,11 @@
+.env
+.env.*
+*.env
+*.env.*
+.netlify/
+secrets/
+*.pem
+*.key
+*.ppk
+*.p12
+*.pfx

@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 const frontend = new URL('../frontend/', import.meta.url);
@@ -12,9 +12,14 @@ if (configuredLab) {
   labLink = url.href;
 }
 
+const assets = ['index.html', 'dashboard.js', 'scheduler.mjs', 'style.css', 'lucide.svg', 'lucide-LICENSE.txt'];
 await mkdir(output, { recursive: true });
-await Promise.all(['index.html', 'dashboard.js', 'scheduler.mjs', 'style.css', 'lucide.svg', 'lucide-LICENSE.txt'].map(file =>
-  copyFile(new URL(file, frontend), resolve(output, file))));
+if (!(await lstat(output)).isDirectory()) throw new Error('The publish folder must be a directory.');
+for (const name of await readdir(output)) {
+  if ((name !== 'load-lab.html' && !assets.includes(name)) || !(await lstat(resolve(output, name))).isFile())
+    throw new Error('The publish folder contains a file outside the static asset list.');
+}
+await Promise.all(assets.map(file => copyFile(new URL(file, frontend), resolve(output, file))));
 
 const template = await readFile(new URL('load-lab.html', frontend), 'utf8');
 const body = labLink

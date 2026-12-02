@@ -56,14 +56,14 @@ services:
       retries: 5
 
   prometheus:
-    image: prom/prometheus:v2.51.0
+    image: prom/prometheus:v3.13.5
     profiles: [observability]
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
 
   grafana:
-    image: grafana/grafana:10.3.3
+    image: grafana/grafana:13.3.2
     profiles: [observability]
     ports: ["127.0.0.1:3000:3000"]
     environment:
