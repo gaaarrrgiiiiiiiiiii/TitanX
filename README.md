@@ -12,3 +12,7 @@ I built TitanX to understand how a scheduler coordinates dependent jobs, handles
 - **Redis, hiredis, and Lua** for the queue, atomic job transitions, and retry state.
 - **HTML, CSS, JavaScript, and Lucide** for the dashboard and interactive simulation.
 - **Docker Compose and GitHub Actions** for the local stack and continuous integration.
+
+## Vercel Deployment
+
+[Open TitanX Job Flow](https://titanx-scheduler.vercel.app/)
